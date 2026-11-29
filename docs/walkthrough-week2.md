@@ -109,22 +109,10 @@ claimed task a fresh expiry, and only then does the server open the log for appe
 
 ## Known gaps
 
-- **No power-loss testing.** Everything here survives a process crash. Surviving a power cut also
-  depends on the `fsync`s actually reaching stable storage. The `strace` test shows they are made,
-  not that the disk honors them. Real testing needs a fault-injecting filesystem (e.g. LazyFS or
-  dm-log-writes) or a VM whose power is pulled.
-- **Out-of-order page loss after a power cut can cause a false refusal.** If a later page of the
-  last (unacknowledged) batch reached disk but an earlier one didn't, replay finds a valid record
-  after garbage and refuses to start, although nothing acknowledged was lost. Safe direction (no
-  silent loss), but it needs a manual truncate. A per-batch commit marker would fix it.
-- **The short-write loop has no direct test.** Regular files almost never short-write; testing it
-  needs a seam to fake `write()`.
-- **Replay holds the whole log in memory and the log never shrinks.** Recovery time and memory
-  grow with history. Snapshots and log compaction are future work. The crash test already shows
-  the slowdown: 20 kills took 14 s, 150 took 541 s.
-- **The forward scan is quadratic in the worst case** (a large garbage region with no valid
-  record). Fine for torn tails; would matter for a big damaged file.
-- **Docker Desktop's disk is virtual**, so `fsync` latency here is not bare-metal latency.
+Moved to [known-gaps.md](known-gaps.md), which every week adds to. The week 2 ones in short: no
+power-loss testing, a possible false refusal to start after a power cut, a log that never
+shrinks, no direct test of the short-write loop, a worst-case quadratic replay scan, and
+container `fsync` timings that aren't bare-metal.
 
 ## Interview questions
 

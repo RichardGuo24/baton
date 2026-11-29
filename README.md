@@ -27,7 +27,7 @@ The server is written from scratch in C++20: a single-threaded `epoll` event loo
 - **Hierarchical file locks.** Locking `src/` blocks `src/parser/lexer.cpp` and the reverse; siblings never conflict.
 - **Handoff notes.** The next agent to claim a task gets every note from earlier attempts.
 
-Full design: [docs/design.md](docs/design.md).
+Full design: [docs/design.md](docs/design.md). What it does not handle yet: [docs/known-gaps.md](docs/known-gaps.md).
 
 ## Layout
 

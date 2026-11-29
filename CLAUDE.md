@@ -44,8 +44,9 @@ Work in small steps and commit after each one that builds and passes tests. Keep
 
 Write `docs/walkthrough-weekN.md`: how a request flows through the new code, each design decision
 and its alternative, the bugs or edge cases hit along the way, and 10 to 15 interview-style
-questions (no answers). Then stop and offer to quiz Richard, one question at a time, no hints up
-front, before starting the next week.
+questions (no answers). Add any new gaps to `docs/known-gaps.md` and close the ones fixed. Then
+stop and offer to quiz Richard, one question at a time, no hints up front, before starting the
+next week.
 
 Also in scope:
 - Build files (CMake), CI, Docker, Kubernetes, Terraform
