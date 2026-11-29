@@ -99,7 +99,7 @@ PrepareResult TaskStore::prepare_claim(const Request& req, TimeMs now) const {
     // The lease expiry is computed here from `now` and stored in the Mutation, so replay
     // reproduces it exactly instead of reading a clock.
     // TODO(week 4): check req.paths against the lock trie and return PathLocked on conflict.
-    return ClaimM{id, req.agent, req.paths, now + kLeaseMs, now};
+    return ClaimM{id, req.agent, req.paths, now + lease_ms_, now};
 }
 
 PrepareResult TaskStore::prepare_complete(const Request& req, TimeMs now) const {
@@ -228,7 +228,7 @@ void TaskStore::rearm_leases(TimeMs now) {
     // not expire until week 3, which also pushes each one onto the heap here.
     for (auto& [id, t] : tasks_) {
         if (t.state != TaskState::Claimed) continue;
-        t.lease_expiry = now + kLeaseMs;
+        t.lease_expiry = now + lease_ms_;
         // TODO(week 3): t.lease_gen += 1; leases_.push(t.lease_expiry, id, t.lease_gen);
     }
 }

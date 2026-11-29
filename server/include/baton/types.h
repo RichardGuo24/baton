@@ -10,8 +10,10 @@ using TaskId = uint64_t;
 using AgentId = std::string;
 using TimeMs = uint64_t;  // milliseconds since the Unix epoch
 
-// How long a claim stays valid without a heartbeat. Agents (via the shim) heartbeat every 20 s.
-inline constexpr TimeMs kLeaseMs = 60'000;
+// How long a claim stays valid without a heartbeat, unless the server is started with
+// --lease-ms. Agents (via the shim) heartbeat every 20 s, so the default tolerates two missed
+// heartbeats. Tests use a much shorter lease so they don't wait a minute for each expiry.
+inline constexpr TimeMs kDefaultLeaseMs = 60'000;
 
 enum class TaskState : uint8_t { Open, Claimed, Done };
 

@@ -98,8 +98,8 @@ TEST(TaskStore, DISABLED_LeaseExpiresWithoutHeartbeat) {
     TaskStore s;
     run(s, req(Op::Create), T0);
     run(s, req(Op::Claim, "a", 1, {"api/"}), T0);
-    EXPECT_TRUE(s.collect_expired(T0 + kLeaseMs - 1).empty());
-    auto expired = s.collect_expired(T0 + kLeaseMs);
+    EXPECT_TRUE(s.collect_expired(T0 + kDefaultLeaseMs - 1).empty());
+    auto expired = s.collect_expired(T0 + kDefaultLeaseMs);
     ASSERT_EQ(expired.size(), 1u);
     s.apply(Mutation{expired[0]});
     EXPECT_EQ(s.find(1)->state, TaskState::Open);
@@ -112,8 +112,8 @@ TEST(TaskStore, DISABLED_HeartbeatExtendsLeaseAndOldEntryIsStale) {
     run(s, req(Op::Claim, "a", 1), T0);
     auto hb = s.heartbeat("a", 1, T0 + 30'000);
     ASSERT_TRUE(std::holds_alternative<TimeMs>(hb));
-    EXPECT_TRUE(s.collect_expired(T0 + kLeaseMs).empty());  // original entry is stale now
-    EXPECT_EQ(s.collect_expired(T0 + 30'000 + kLeaseMs).size(), 1u);
+    EXPECT_TRUE(s.collect_expired(T0 + kDefaultLeaseMs).empty());  // original entry is stale now
+    EXPECT_EQ(s.collect_expired(T0 + 30'000 + kDefaultLeaseMs).size(), 1u);
 }
 
 TEST(TaskStore, DISABLED_NextClaimerSeesNotes) {
@@ -121,8 +121,8 @@ TEST(TaskStore, DISABLED_NextClaimerSeesNotes) {
     run(s, req(Op::Create), T0);
     run(s, req(Op::Claim, "c", 1), T0);
     run(s, req(Op::Note, "c", 1, {}, "loader refactored; tests failing on empty payload"), T0);
-    for (const auto& e : s.collect_expired(T0 + kLeaseMs)) s.apply(Mutation{e});
-    json claimed = run(s, req(Op::Claim, "a", 1), T0 + kLeaseMs);
+    for (const auto& e : s.collect_expired(T0 + kDefaultLeaseMs)) s.apply(Mutation{e});
+    json claimed = run(s, req(Op::Claim, "a", 1), T0 + kDefaultLeaseMs);
     EXPECT_EQ(s.find(1)->notes.size(), 1u);
     EXPECT_EQ(s.find(1)->attempts, 2u);
     (void)claimed;
@@ -178,8 +178,8 @@ TEST(TaskStore, ClaimResponseHasTaskAndLease) {
     EXPECT_EQ(r["task"]["id"], 1);
     EXPECT_EQ(r["task"]["state"], "claimed");
     EXPECT_EQ(r["task"]["holder"], "a");
-    EXPECT_EQ(r["task"]["lease_expires_in_ms"], kLeaseMs);
-    EXPECT_EQ(r["lease_expiry"], T0 + kLeaseMs);
+    EXPECT_EQ(r["task"]["lease_expires_in_ms"], kDefaultLeaseMs);
+    EXPECT_EQ(r["lease_expiry"], T0 + kDefaultLeaseMs);
     EXPECT_EQ(s.find(1)->attempts, 1u);
     EXPECT_EQ(s.find(1)->lease_gen, 1u);
 }
@@ -262,4 +262,12 @@ TEST(TaskStore, ReplayingCreateClaimCompleteRebuildsSameState) {
     // And the next id continues where the live store left off.
     auto next = replayed.prepare(req(Op::Create), T0);
     EXPECT_EQ(std::get<CreateM>(std::get<Mutation>(next)).id, 4u);
+}
+
+TEST(TaskStore, LeaseLengthIsConfigurable) {
+    TaskStore s(500);
+    EXPECT_EQ(s.lease_ms(), 500u);
+    run(s, req(Op::Create), T0);
+    json r = run(s, req(Op::Claim, "a", 1), T0);
+    EXPECT_EQ(r["lease_expiry"], T0 + 500);
 }

@@ -35,6 +35,12 @@ using PrepareResult = std::variant<Mutation, StoreError>;
 
 class TaskStore {
    public:
+    // `lease_ms` is how long a claim (or a heartbeat) keeps a task. It only affects new claims,
+    // heartbeats and rearm_leases: a claim's expiry is computed once in prepare() and logged, so
+    // replay gives the same state whatever lease length the server is restarted with.
+    explicit TaskStore(TimeMs lease_ms = kDefaultLeaseMs) : lease_ms_(lease_ms) {}
+    TimeMs lease_ms() const { return lease_ms_; }
+
     // Validate a mutating request (create, claim, lock, note, complete, release) and build the
     // Mutation that would carry it out. Must NOT change any state.
     // Examples of errors: claiming a non-open task -> TaskTaken; acting on a task you do not hold
@@ -48,7 +54,7 @@ class TaskStore {
     nlohmann::json apply(const Mutation& m);
 
     // Renew the lease on a task the agent holds (and so its locks). Not logged.
-    // TODO(richard): set lease_expiry = now + kLeaseMs and push onto the heap.
+    // TODO(richard): set lease_expiry = now + lease_ms() and push onto the heap.
     std::variant<TimeMs, StoreError> heartbeat(const AgentId& agent, TaskId task, TimeMs now);
 
     // Read-only view for the `list` op.
@@ -58,7 +64,7 @@ class TaskStore {
     // The caller logs them, syncs, then applies them. TODO(richard)
     std::vector<ExpireM> collect_expired(TimeMs now);
 
-    // After replay: give every Claimed task a fresh lease of now + kLeaseMs and rebuild the heap.
+    // After replay: give every Claimed task a fresh lease of now + lease_ms() and rebuild the heap.
     // TODO(richard)
     void rearm_leases(TimeMs now);
 
@@ -72,6 +78,7 @@ class TaskStore {
     PrepareResult prepare_complete(const Request& req, TimeMs now) const;
     std::string open_suggestions() const;
 
+    TimeMs lease_ms_;
     std::unordered_map<TaskId, Task> tasks_;
     std::set<TaskId> open_;  // ordered: oldest open task first
     PathTrie locks_;

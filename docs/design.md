@@ -141,7 +141,7 @@ A claim is only valid while its lease is renewed; the event loop itself is the t
 
 **Leases**
 
-- Lease length: 60 s (`kLeaseMs`). Shims heartbeat every 20 s, so two missed heartbeats are tolerated.
+- Lease length: 60 s by default (`kDefaultLeaseMs`), set with `--lease-ms`. Shims heartbeat every 20 s, so two missed heartbeats are tolerated. The crash test runs with a short lease (hundreds of ms) so it can check reclaim timing without waiting a minute per round; the server warns when the lease is under three heartbeats. Replay does not depend on the lease length: each claim's expiry is computed once and logged, and only `rearm_leases` uses the current setting.
 - On claim or heartbeat: set `lease_expiry = now + 60s` and push `{expiry, task, lease_gen}` onto the heap.
 - On claim only: increment `lease_gen`. Any older heap entry for that task now has a stale generation.
 - Expiry check: each loop iteration calls `epoll_wait` with a timeout equal to the time until the heap's earliest expiry. After it returns, pop every entry whose expiry has passed. Skip it if the task's `lease_gen` or `lease_expiry` no longer match (a later heartbeat or claim superseded it). Otherwise expire the task: log an `ExpireM`, set it to Open, release its paths.
