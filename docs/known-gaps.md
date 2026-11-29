@@ -73,6 +73,9 @@ time. A step backwards makes leases last longer than they should; a step forward
 early, so a healthy agent can lose its task. (`epoll_wait`'s timeout is relative, so the loop
 doesn't hang, but the expiry it compares against has moved.)
 
+Measured in the Docker dev container: one 0.08 ms backwards step of the wall clock in 40 s
+(week 4). No backwards timestamps appeared in a 53,000-record crash-test log.
+
 - **Fix:** compute leases from `steady_clock`, which never jumps, and keep wall-clock time only
   for the timestamps shown to people. After a restart `rearm_leases` already starts every lease
   fresh, so steady-clock values never need to survive one.
@@ -102,6 +105,45 @@ of `LeaseTest`, 150 crash-test kills).
 The checker only knows a holder's lease from acknowledged claim and heartbeat replies, and treats
 a sent-but-unacknowledged release as a release. Some real double-holds could slip through; none
 can be reported falsely. Server-side tracing of lease ownership would make the check exact.
+
+## Path locks (week 4)
+
+### Locks are advisory
+Nothing stops an agent from editing a file it never locked. Baton only coordinates agents that ask
+first (the shim's tool descriptions tell them to).
+
+- **Fix:** enforcement would have to live where edits happen, e.g. a pre-commit hook or editor
+  integration that checks `holder_of` before writing.
+
+### Paths are compared as strings, not as files
+Segments are normalized (`src`, `/src/` and `./src` are one node), but nothing is checked against
+the filesystem. On a case-insensitive filesystem (macOS by default) `Src/` and `src/` are the
+same directory and don't conflict. Symlinks give a file several names that don't conflict.
+
+- **Fix:** have the shim resolve paths (`realpath`, case folding on case-insensitive volumes)
+  before sending them; the server stays filesystem-agnostic.
+
+### No waiting, no fairness
+A conflicting request is refused straight away. An agent that keeps retrying a busy path can be
+starved by others that happen to get in first. (There's no deadlock, because nobody ever waits
+while holding.)
+
+- **Fix:** an optional wait queue per path, with FIFO wake-ups and a timeout.
+
+### `PATH_LOCKED` lists every conflict
+`conflicts` names every lock below a requested path. Locking `/` in a busy repo could return
+thousands of entries in one reply.
+
+- **Fix:** cap the list (say 20) and report the total count.
+
+### `lock` replies carry no lease time
+`LockM` has no timestamp, so its reply can't say how long the lease has left (claims and
+heartbeats do). Agents already know it from those.
+
+### Crash-test invariant 3 relies on a shared clock
+The checker compares the test's own clock (for `lock` ack times) with server timestamps. That's
+valid only while both run on one machine, as they do now. It can also miss violations, like
+invariant 1.
 
 ## Protocol and leases (from docs/design.md)
 
