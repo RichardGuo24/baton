@@ -94,6 +94,7 @@ class Hold:
     task: int
     agent: str
     expiry: int  # server ms; raised by acknowledged heartbeats
+    claimed_at: int  # server ms the claim was prepared
     # (path, latest time it can have been locked): exact for claim paths (the claim's server
     # time), the ack's arrival time for paths added with `lock`.
     locks: list[tuple[str, int]] = field(default_factory=list)
@@ -150,7 +151,10 @@ class Ledger:
     def on_lock(self, task: int, agent: str, paths: list[str], sent: int, acked: int) -> None:
         self.check_paths(task, agent, paths, sent, acked)
         h = self.holds.get(task)
-        if h and h.agent == agent:
+        # Attach the paths to the claim that already existed when the lock was SENT. A replay of
+        # agent ledgers can see a newer claim of the same task first (lock, release and re-claim
+        # in one millisecond), and that claim never had these paths.
+        if h and h.agent == agent and h.claimed_at <= sent:
             h.locks += [(p, acked) for p in paths]
             self.locking[task] = h
 
@@ -170,7 +174,7 @@ class Ledger:
                 )
             else:
                 self.expiries_seen += 1
-        self.holds[task] = Hold(task, agent, expiry, [(p, claimed_at) for p in paths])
+        self.holds[task] = Hold(task, agent, expiry, claimed_at, [(p, claimed_at) for p in paths])
         if paths:
             self.locking[task] = self.holds[task]
         else:

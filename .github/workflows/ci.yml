@@ -28,6 +28,14 @@ jobs:
       - name: Crash test (short; run 100+ kills locally with scripts/dev.sh crash)
         run: python3 scripts/crash_test.py --kills 15
 
+  chaos-docker:
+    # The Kubernetes chaos test's images, agents and invariant check, on plain Docker.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaos test (8 agents, 30 s; run longer locally with scripts/docker_chaos.sh)
+        run: scripts/docker_chaos.sh 8 30
+
   shim:
     runs-on: ubuntu-24.04
     steps:
