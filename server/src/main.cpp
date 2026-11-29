@@ -14,11 +14,12 @@ namespace {
 
 void usage() {
     std::cerr << "usage: baton-server [--host ADDR] [--port N] [--wal PATH | --no-wal]"
-                 " [--lease-ms N]\n"
+                 " [--lease-ms N] [--no-group-commit]\n"
                  "  defaults: --host 0.0.0.0 --port 7000 --wal baton.wal --lease-ms 60000\n"
                  "  --no-wal: keep everything in memory only; all state is lost on exit\n"
                  "  --lease-ms: how long a claim lasts without a heartbeat (short values are for "
-                 "tests)\n";
+                 "tests)\n"
+                 "  --no-group-commit: fsync after every write request (benchmarks only)\n";
 }
 
 }  // namespace
@@ -39,6 +40,7 @@ int main(int argc, char** argv) {
         else if (arg == "--port") config.port = static_cast<uint16_t>(std::stoi(next()));
         else if (arg == "--wal") config.wal_path = next();
         else if (arg == "--no-wal") config.use_wal = false;
+        else if (arg == "--no-group-commit") config.group_commit = false;
         else if (arg == "--lease-ms") {
             long long v = std::atoll(next().c_str());
             if (v <= 0) {

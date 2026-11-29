@@ -246,7 +246,7 @@ Kubernetes is used to prove fault tolerance at scale, not to scale the server: o
 | --- | --- |
 | Claims per second | Load generator with N connections, each claim-then-complete in a loop |
 | p50 and p99 claim latency (µs) | Client-side timing per request |
-| Throughput with vs without group commit | `fsync` per request vs per loop iteration |
+| Throughput with vs without group commit | `fsync` per request (`--no-group-commit`, a benchmark-only flag; replies are still held to the end of the iteration) vs per loop iteration |
 | Recovery time | Process start to accepting connections, for logs of 10k, 100k and 1M records |
 | Lease reclaim time | Agent kill to task back in Open |
 

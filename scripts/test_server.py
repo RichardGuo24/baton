@@ -45,13 +45,13 @@ class Server:
     """A baton-server child process on a free port."""
 
     def __init__(self, wal: str | None = None, env: dict[str, str] | None = None,
-                 lease_ms: int | None = None) -> None:
+                 lease_ms: int | None = None, extra_args: list[str] | None = None) -> None:
         """In memory (--no-wal) by default; pass a path to run durably on that log.
         `env` adds to (or overrides) the server's environment. `lease_ms` shortens leases."""
         storage = ["--wal", wal] if wal else ["--no-wal"]
         lease = ["--lease-ms", str(lease_ms)] if lease_ms else []
         self.proc = subprocess.Popen(
-            [SERVER, "--host", "127.0.0.1", "--port", "0", *storage, *lease],
+            [SERVER, "--host", "127.0.0.1", "--port", "0", *storage, *lease, *(extra_args or [])],
             stderr=subprocess.PIPE,
             text=True,
             env={**SERVER_ENV, **(env or {})},
@@ -392,8 +392,9 @@ class DurableServerTest(unittest.TestCase):
             self.assertNotIn("runtime error:", log, log)
         self.dir.cleanup()
 
-    def start(self, env: dict[str, str] | None = None, lease_ms: int | None = None) -> Server:
-        s = Server(wal=self.wal, env=env, lease_ms=lease_ms)
+    def start(self, env: dict[str, str] | None = None, lease_ms: int | None = None,
+              extra_args: list[str] | None = None) -> Server:
+        s = Server(wal=self.wal, env=env, lease_ms=lease_ms, extra_args=extra_args)
         self.servers.append(s)
         return s
 
@@ -532,6 +533,19 @@ class WalTest(DurableServerTest):
         calls = [line for line in Path(trace).read_text().splitlines() if "fsync(" in line]
         self.assertEqual(len(calls), 3, "\n".join(calls))
         self.assertTrue(all(line.rstrip().endswith("= 0") for line in calls), calls)
+
+    def test_no_group_commit_fsyncs_every_write(self) -> None:
+        # The benchmark-only mode: same batch as above, one fsync per record instead of ~1.
+        s = self.start(extra_args=["--no-group-commit"])
+        c = s.connect()
+        n = 50
+        c.send_raw(b"".join(
+            (json.dumps({"req_id": i, "op": "create", "title": f"t{i}"}) + "\n").encode()
+            for i in range(n)
+        ))
+        for i in range(n):
+            self.assertEqual(c.recv()["req_id"], i)
+        self.assertIn(f"wal: {n} records in {n} fsyncs", self.stop(s))
 
     def test_reads_and_errors_do_not_fsync(self) -> None:
         s = self.start()

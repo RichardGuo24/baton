@@ -303,9 +303,19 @@ void Server::handle_line(Connection& c, std::string_view line) {
                 std::optional<Record> record;
                 if (wal_) record = to_record(m);
                 reply = ok_response(req_id, store_.apply(m));
-                if (record) wal_->append(*record);
+                if (record) {
+                    wal_->append(*record);
+                    // Benchmark mode: one fsync per request, the cost group commit avoids. A
+                    // failure must stop the server like the normal commit point does, so the
+                    // catch blocks below rethrow WalError instead of turning it into a reply.
+                    if (!config_.group_commit) wal_->sync();
+                }
             }
         }
+    } catch (const WalError&) {
+        // A failed write or fsync is not this request's fault, and continuing would serve state
+        // that may not be on disk (fsyncgate). Leave run(); main exits; replay recovers.
+        throw;
     } catch (const ProtocolError& e) {
         reply = error_response(e.req_id(), ErrorCode::BadRequest,
                                std::string("Bad request: ") + e.what() +
