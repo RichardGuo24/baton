@@ -6,7 +6,7 @@ Agents connect over [MCP](https://modelcontextprotocol.io). They claim tasks, **
 
 The server is written from scratch in C++20: a single-threaded `epoll` event loop, a write-ahead log with replay-based crash recovery, a lease heap, and a path trie for hierarchical file locks.
 
-> **Status:** early development. The protocol, mutation codec, MCP shim, epoll event loop and in-memory create/claim/complete work (`--no-wal`); the WAL, leases and locks are being built now. See [Roadmap](#roadmap).
+> **Status:** early development. The protocol, MCP shim, epoll event loop, create/claim/complete, and the write-ahead log with group commit and crash recovery work; leases and locks are being built now. See [Roadmap](#roadmap).
 
 ## How it works
 
@@ -36,7 +36,7 @@ server/include/baton/   headers: types, protocol, mutation, task_store, path_tri
 server/src/             implementations + main.cpp
 tests/                  GoogleTest unit tests (spec tests for unbuilt parts are DISABLED_)
 shim/                   Python MCP shim (pip install -e shim)
-scripts/                smoke test client; later: load generator, crash test
+scripts/                smoke test, end-to-end tests, kill -9 crash test, dev container; later: load generator
 deploy/                 later: Docker, kind, GKE + Terraform
 docs/                   design doc
 ```
@@ -54,7 +54,7 @@ ctest --test-dir build --output-on-failure
 Run the server and poke it directly:
 
 ```bash
-./build/server/baton-server --port 7000 --wal baton.wal   # durable (from week 2)
+./build/server/baton-server --port 7000 --wal baton.wal   # durable: replays baton.wal on start
 ./build/server/baton-server --port 7000 --no-wal          # in memory only
 python3 scripts/smoke.py
 ```
@@ -74,7 +74,8 @@ Docker Desktop running. Docker Desktop runs a real Linux kernel in a VM it manag
 `epoll`, `fsync` and `kill -9` behave exactly as on Linux.
 
 ```bash
-scripts/dev.sh test             # build with ASan + UBSan, then unit, end-to-end and smoke tests
+scripts/dev.sh test             # build with ASan + UBSan, then unit, end-to-end, smoke, short crash test
+scripts/dev.sh crash --kills 150   # kill -9 crash test: load, kill, restart, check invariants
 scripts/dev.sh build            # just build
 scripts/dev.sh server           # run baton-server on 127.0.0.1:7000, reachable from the Mac
 scripts/dev.sh shell            # shell in the container (repo at /baton, build at /build)
@@ -117,7 +118,7 @@ Tools the agent gets: `create_task`, `list_tasks`, `claim_task`, `lock_paths`, `
 
 - [x] Wire protocol, mutation codec, MCP shim, CI
 - [x] Week 1: epoll event loop; create, list, claim, complete in memory
-- [ ] Week 2: write-ahead log, replay, `kill -9` crash test
+- [x] Week 2: write-ahead log, replay, `kill -9` crash test
 - [ ] Week 3: leases with expiry, handoff notes
 - [ ] Week 4: hierarchical path locks
 - [ ] Week 5: load generator, benchmarks, `perf`, dogfood with real agents
