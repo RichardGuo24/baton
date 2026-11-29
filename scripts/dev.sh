@@ -2,7 +2,8 @@
 # Build, test and run Baton inside a Linux container (see deploy/dev.Dockerfile).
 #
 #   scripts/dev.sh build            configure + build (Debug, ASan + UBSan, like CI)
-#   scripts/dev.sh test             build, then unit tests, end-to-end tests and the smoke test
+#   scripts/dev.sh test             build, then unit, end-to-end, smoke and a short crash test
+#   scripts/dev.sh crash [ARGS]     build, then the kill -9 crash test (default 100 kills)
 #   scripts/dev.sh server [ARGS]    run baton-server on port 7000, reachable from the Mac
 #   scripts/dev.sh shell            interactive shell in the container
 #   scripts/dev.sh clean            delete the build volume (next build starts from scratch)
@@ -54,13 +55,16 @@ TEST="$BUILD"' \
     && ctest --test-dir /build --output-on-failure \
     && BATON_SERVER=/build/server/baton-server python3 scripts/test_server.py -v \
     && { /build/server/baton-server --host 127.0.0.1 --port 7000 --no-wal & pid=$!; \
-         sleep 1; python3 scripts/smoke.py; status=$?; kill -TERM $pid; wait $pid; exit $status; }'
+         sleep 1; python3 scripts/smoke.py; status=$?; kill -TERM $pid; wait $pid; \
+         [ $status -eq 0 ] || exit $status; } \
+    && BATON_SERVER=/build/server/baton-server python3 scripts/crash_test.py --kills 10'
 
 cmd="${1:-test}"
 shift || true
 case "$cmd" in
     build) run bash -c "$BUILD" ;;
     test) run bash -c "$TEST" ;;
+    crash) run bash -c "$BUILD && BATON_SERVER=/build/server/baton-server python3 scripts/crash_test.py $*" ;;
     server)
         # Listen on 0.0.0.0 inside the container and publish port 7000, so the shim or
         # scripts/smoke.py on the Mac can connect to 127.0.0.1:7000. Defaults to --no-wal until
@@ -76,7 +80,7 @@ case "$cmd" in
         echo "Removed the build volume and the dev image."
         ;;
     *)
-        echo "usage: scripts/dev.sh [build|test|server [ARGS]|shell|clean]" >&2
+        echo "usage: scripts/dev.sh [build|test|crash [ARGS]|server [ARGS]|shell|clean]" >&2
         exit 2
         ;;
 esac

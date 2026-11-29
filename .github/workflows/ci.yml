@@ -25,6 +25,8 @@ jobs:
           python3 scripts/smoke.py
           kill -TERM %1
           wait %1
+      - name: Crash test (short; run 100+ kills locally with scripts/dev.sh crash)
+        run: python3 scripts/crash_test.py --kills 15
 
   shim:
     runs-on: ubuntu-24.04

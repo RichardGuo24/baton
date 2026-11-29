@@ -17,6 +17,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -43,14 +44,15 @@ SERVER_ENV.setdefault("ASAN_OPTIONS", "detect_stack_use_after_return=0")
 class Server:
     """A baton-server child process on a free port."""
 
-    def __init__(self, wal: str | None = None) -> None:
-        """In memory (--no-wal) by default; pass a path to run durably on that log."""
+    def __init__(self, wal: str | None = None, env: dict[str, str] | None = None) -> None:
+        """In memory (--no-wal) by default; pass a path to run durably on that log.
+        `env` adds to (or overrides) the server's environment."""
         storage = ["--wal", wal] if wal else ["--no-wal"]
         self.proc = subprocess.Popen(
             [SERVER, "--host", "127.0.0.1", "--port", "0", *storage],
             stderr=subprocess.PIPE,
             text=True,
-            env=SERVER_ENV,
+            env={**SERVER_ENV, **(env or {})},
         )
         assert self.proc.stderr is not None
         # With a WAL, "replayed N records ..." comes first. Read until "listening on HOST:PORT".
@@ -386,8 +388,8 @@ class WalTest(unittest.TestCase):
             self.assertNotIn("runtime error:", log, log)
         self.dir.cleanup()
 
-    def start(self) -> Server:
-        s = Server(wal=self.wal)
+    def start(self, env: dict[str, str] | None = None) -> Server:
+        s = Server(wal=self.wal, env=env)
         self.servers.append(s)
         return s
 
@@ -488,6 +490,42 @@ class WalTest(unittest.TestCase):
         self.assertEqual(records, n)
         # Normally 1. Allow a few in case the kernel split the data across reads.
         self.assertLessEqual(fsyncs, 5, log)
+
+    def test_fsync_really_reaches_the_kernel(self) -> None:
+        # kill -9 cannot catch a missing fsync: the page cache survives a process crash, so the
+        # crash test passes even with fsync deleted (checked by hand). This test watches the
+        # syscalls themselves instead. Needs strace, which the dev container has and CI does not.
+        if shutil.which("strace") is None:
+            self.skipTest("strace not installed")
+        # LeakSanitizer cannot run under ptrace and would fail the exit; the other checks stay on.
+        asan = SERVER_ENV.get("ASAN_OPTIONS", "")
+        s = self.start(env={"ASAN_OPTIONS": f"{asan}:detect_leaks=0".lstrip(":")})
+        trace = os.path.join(self.dir.name, "trace")
+        # Attach to the running server rather than launching it under strace, so SIGTERM still
+        # goes straight to the server; strace exits on its own when the server does.
+        tracer = subprocess.Popen(
+            ["strace", "-qq", "-e", "trace=fsync", "-o", trace, "-p", str(s.proc.pid)],
+            stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            # Wait until strace has attached: the server shows a TracerPid in /proc.
+            deadline = time.monotonic() + 5
+            while "TracerPid:\t0" in Path(f"/proc/{s.proc.pid}/status").read_text():
+                if tracer.poll() is not None or time.monotonic() > deadline:
+                    self.skipTest(f"strace cannot attach here: {tracer.stderr.read()[:200]}")
+                time.sleep(0.02)
+            c = s.connect()
+            for i in range(3):  # one at a time: three loop iterations, three commits
+                self.assertTrue(c.call("create", title=f"t{i}")["ok"])
+            self.stop(s)
+            tracer.wait(timeout=10)
+        finally:
+            if tracer.poll() is None:
+                tracer.kill()
+            tracer.stderr.close()
+        calls = [line for line in Path(trace).read_text().splitlines() if "fsync(" in line]
+        self.assertEqual(len(calls), 3, "\n".join(calls))
+        self.assertTrue(all(line.rstrip().endswith("= 0") for line in calls), calls)
 
     def test_reads_and_errors_do_not_fsync(self) -> None:
         s = self.start()
