@@ -180,6 +180,37 @@ The MCP shim has an import check in CI, but no real coding agents have run again
 server then exits without sending the held replies. That would need a filesystem that can be made
 to fail on demand (a small tmpfs that fills up, or a FUSE layer).
 
+## Kubernetes (week 6)
+
+### The kind and GKE runs haven't happened
+Only the Docker version of the chaos test (`scripts/docker_chaos.sh`) has run. The manifests render
+and the Terraform validates, but neither has been applied to a real cluster. `kind` needs
+installing (`brew install kind`), and GKE needs a project, billing and an explicit go-ahead.
+
+### The agents' ledger needs a single node
+Agents write their acknowledgements to a hostPath, which pods can share only on one node. Fine for
+`kind` and the one-node GKE pool, but it caps the test at one node's worth of pods.
+
+- **Fix:** send acknowledgements to a small collector Service (or object storage) instead of a
+  local file.
+
+### Chaos only deletes pods
+No network partitions, no slow or full disks, no node failures, no clock skew. The server's PVC is
+also never lost: with one node, losing the node loses the whole test.
+
+- **Fix:** add network chaos (e.g. Chaos Mesh, or `tc` in a sidecar), a full-disk volume, and on
+  GKE, delete the node itself.
+
+### Simulated agents, not real ones
+`agent_sim.py` speaks the wire protocol directly. The MCP shim, which real agents use, isn't in the
+loop, so its heartbeating and reconnect behavior aren't tested under chaos.
+
+### GKE images are built under emulation
+`k8s_chaos.sh gke` builds amd64 images on an arm64 Mac with QEMU. Slow, and not tested yet.
+
+### The tools image runs as root
+It writes to the hostPath ledger. The server image runs as uid 10001.
+
 ## Protocol and leases (from docs/design.md)
 
 ### Retries can repeat non-idempotent writes

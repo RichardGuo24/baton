@@ -6,7 +6,7 @@ Agents connect over [MCP](https://modelcontextprotocol.io). They claim tasks, **
 
 The server is written from scratch in C++20: a single-threaded `epoll` event loop, a write-ahead log with replay-based crash recovery, a lease heap, and a path trie for hierarchical file locks.
 
-> **Status:** early development. The protocol, MCP shim, epoll event loop, create/claim/complete, the write-ahead log with group commit and crash recovery, leases with expiry, handoff notes and hierarchical path locks work, with measured benchmarks; Kubernetes deployment is next. See [Roadmap](#roadmap).
+> **Status:** early development. The protocol, MCP shim, epoll event loop, create/claim/complete, the write-ahead log with group commit and crash recovery, leases with expiry, handoff notes and hierarchical path locks work, with measured benchmarks and a chaos test that runs in containers (Kubernetes manifests and GKE Terraform are written but not yet run on a cluster). See [Roadmap](#roadmap).
 
 ## How it works
 
@@ -37,7 +37,7 @@ server/src/             implementations + main.cpp
 tests/                  GoogleTest unit tests (spec tests for unbuilt parts are DISABLED_)
 shim/                   Python MCP shim (pip install -e shim)
 scripts/                smoke, end-to-end and kill -9 crash tests, load generator, benchmarks, profiler, dev container
-deploy/                 later: Docker, kind, GKE + Terraform
+deploy/                 Dockerfiles, Kubernetes manifests (kind and GKE), Terraform; see deploy/README.md
 docs/                   design doc
 ```
 
@@ -79,6 +79,7 @@ scripts/dev.sh test             # build with ASan + UBSan, then unit, end-to-end
 scripts/dev.sh crash --kills 150   # kill -9 crash test: load, kill, restart, check invariants
 scripts/dev.sh bench            # Release build + benchmarks (docs/benchmarks.md)
 scripts/dev.sh perf             # Release build + perf CPU profile
+scripts/docker_chaos.sh 20 120  # chaos test in containers: 20 agents, server and agents SIGKILLed
 scripts/dev.sh build            # just build
 scripts/dev.sh server           # run baton-server on 127.0.0.1:7000, reachable from the Mac
 scripts/dev.sh shell            # shell in the container (repo at /baton, build at /build)
@@ -125,7 +126,7 @@ Tools the agent gets: `create_task`, `list_tasks`, `claim_task`, `lock_paths`, `
 - [x] Week 3: leases with expiry, handoff notes
 - [x] Week 4: hierarchical path locks
 - [x] Week 5: load generator, benchmarks, `perf` (dogfooding with real agents not done yet)
-- [ ] Week 6: Kubernetes chaos test (kind, then GKE via Terraform)
+- [x] Week 6: Kubernetes chaos test: images, manifests, chaos and check jobs, Terraform (Docker version run; kind and GKE runs not yet)
 
 ## Benchmarks
 
