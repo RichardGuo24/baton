@@ -168,10 +168,18 @@ StoreError TaskStore::path_locked_error(const std::vector<LockConflict>& conflic
             msg = (c.requested == c.held || split_path(c.requested) == split_path(c.held))
                       ? c.held + " is locked by "
                       : c.requested + " overlaps " + c.held + ", which is locked by ";
-            msg += agent + " (" + task_str(c.holder) + "); its lease has about " +
-                   std::to_string((left + 999) / 1000) +
-                   " more seconds unless renewed. Wait for it, work on paths that don't overlap, "
-                   "or take another task.";
+            if (holder && holder->state == TaskState::Claimed) {
+                msg += agent + " (" + task_str(c.holder) + "); its lease has about " +
+                       std::to_string((left + 999) / 1000) +
+                       " more seconds unless renewed. Wait for it, work on paths that don't "
+                       "overlap, or take another task.";
+            } else {
+                // A lock whose task isn't held any more should be impossible: complete, release
+                // and expire all unlock. Say so instead of naming an empty agent.
+                msg += task_str(c.holder) +
+                       ", which is no longer held. This is a server bug; please report it. Work "
+                       "on paths that don't overlap in the meantime.";
+            }
             held_by = {{"agent", agent}, {"task", c.holder}, {"path", c.held},
                        {"expires_in_ms", left}};
         }

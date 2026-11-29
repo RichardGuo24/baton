@@ -34,7 +34,13 @@ Invariants checked:
      and every note on a task was actually sent. (The design doc says "count equals
      acknowledged"; with replies lost in a crash, a note can be durable without its "ok", so
      equality becomes "acknowledged <= present <= sent".)
-  (3, path locks, arrives in week 4.)
+  3. No two tasks ever hold overlapping paths at the same time. Same reasoning as 1: a new
+     lock is a violation if another task's overlapping lock had definitely started (its claim's
+     server time, or the arrival of its lock ack) and its hold definitely hadn't ended (before
+     its last known expiry, with no release or complete sent). Server and test share the
+     machine's clock, which is what makes client-side ack times comparable.
+     Also, no lock leaks: once a restart's reclaim leaves nothing held, a probe must be able to
+     lock "/" (the whole repo).
 
 Unacknowledged requests may or may not have survived; both are fine.
 
@@ -64,13 +70,38 @@ from test_server import RECORD_CREATE, SERVER, Client, Server, encode_record  # 
 RECLAIM_SLACK_S = 1.0  # invariant 4: "within one lease period (+ 1 s slack)"
 
 
+# Paths workers lock: few enough, and nested enough, that tasks collide on them all the time.
+PATH_POOL = ["src/", "src/api/", "src/api/routes.py", "src/parser/", "docs/", "README.md",
+             "tests/", "tests/unit/"]
+
+
+def overlaps(a: str, b: str) -> bool:
+    """Same rule as the server's trie: one path is the other or inside it."""
+    pa, pb = [x for x in a.split("/") if x], [x for x in b.split("/") if x]
+    n = min(len(pa), len(pb))
+    return pa[:n] == pb[:n]
+
+
+def now_ms() -> int:
+    # Server and test share the machine's wall clock, so client times compare with server times.
+    return int(time.time() * 1000)
+
+
 @dataclass
 class Hold:
     """What the ledger knows about the latest acknowledged claim of one task."""
 
+    task: int
     agent: str
     expiry: int  # server ms; raised by acknowledged heartbeats
-    release_sent: bool = False
+    # (path, latest time it can have been locked): exact for claim paths (the claim's server
+    # time), the ack's arrival time for paths added with `lock`.
+    locks: list[tuple[str, int]] = field(default_factory=list)
+    release_sent: bool = False  # a release or complete was sent: the hold may have ended since
+
+    def ended_by(self, t: int) -> bool:
+        """Might this hold have ended by server time t? (True when unsure.)"""
+        return self.release_sent or t >= self.expiry
 
 
 @dataclass
@@ -83,17 +114,49 @@ class Ledger:
     created: dict[int, str] = field(default_factory=dict)  # task id -> title
     claimers: dict[int, set[str]] = field(default_factory=dict)  # task id -> agents ever acked
     holds: dict[int, Hold] = field(default_factory=dict)  # task id -> latest acked claim
+    locking: dict[int, Hold] = field(default_factory=dict)  # holds that have paths, maybe live
     completed: dict[int, str] = field(default_factory=dict)  # task id -> summary
     notes_sent: dict[int, set[str]] = field(default_factory=dict)  # includes "Released: ..."
     notes_acked: dict[int, set[str]] = field(default_factory=dict)
     recent: list[int] = field(default_factory=list)  # ids workers pick claims from
     violations: list[str] = field(default_factory=list)
     claims: int = 0
+    lock_conflicts_refused: int = 0  # PATH_LOCKED replies: the trie doing its job
     expiries_seen: int = 0  # claims that took over a lease which had run out
     takeovers_after_release: int = 0
 
-    def on_claim(self, task: int, agent: str, expiry: int) -> None:
+    def check_paths(self, task: int, agent: str, paths: list[str], earliest: int,
+                    latest: int) -> None:
+        """Invariant 3: `task` got `paths` at some server time in [earliest, latest]. Report any
+        other task that held an overlapping path for that WHOLE window: its lock started at or
+        before `earliest`, and its hold definitely hadn't ended by `latest`. (Checking only
+        `earliest` was a real false alarm: a lock sent just before another task's lease expired,
+        and applied just after.)"""
+        for other in list(self.locking.values()):
+            if other.task == task:
+                continue
+            if other.ended_by(latest):
+                if earliest - other.expiry > 10 * self.lease_ms:
+                    del self.locking[other.task]  # long gone; keep the scan short
+                continue
+            for mine in paths:
+                for theirs, since in other.locks:
+                    if since <= earliest and overlaps(mine, theirs):
+                        self.violations.append(
+                            f"task {task} ({agent}) got {mine!r} in [{earliest}, {latest}] while task "
+                            f"{other.task} ({other.agent}) held {theirs!r} since {since} "
+                            f"until at least {other.expiry}")
+
+    def on_lock(self, task: int, agent: str, paths: list[str], sent: int, acked: int) -> None:
+        self.check_paths(task, agent, paths, sent, acked)
+        h = self.holds.get(task)
+        if h and h.agent == agent:
+            h.locks += [(p, acked) for p in paths]
+            self.locking[task] = h
+
+    def on_claim(self, task: int, agent: str, expiry: int, paths: list[str]) -> None:
         claimed_at = expiry - self.lease_ms  # server time the claim was prepared
+        self.check_paths(task, agent, paths, claimed_at, claimed_at)  # exact: server time
         if task in self.completed:
             self.violations.append(f"task {task} claimed by {agent} after its completion was acked")
         prev = self.holds.get(task)
@@ -107,7 +170,11 @@ class Ledger:
                 )
             else:
                 self.expiries_seen += 1
-        self.holds[task] = Hold(agent, expiry)
+        self.holds[task] = Hold(task, agent, expiry, [(p, claimed_at) for p in paths])
+        if paths:
+            self.locking[task] = self.holds[task]
+        else:
+            self.locking.pop(task, None)
         self.claimers.setdefault(task, set()).add(agent)
         self.claims += 1
 
@@ -146,19 +213,33 @@ def worker(port: int, agent: str, ledger: Ledger, rng: random.Random) -> None:
             # Usually claim one of the last few tasks anyone created, so workers race for the
             # same ids. Sometimes claim without an id, which takes the oldest open task: those
             # are the ones released or expired earlier, so leases really do change hands.
+            paths = rng.sample(PATH_POOL, rng.randint(0, 2))
             if rng.random() < 0.3:
-                r = c.call("claim", agent=agent)
+                r = c.call("claim", agent=agent, paths=paths)
             else:
                 with ledger.lock:
                     if not ledger.recent:
                         continue
                     pick = rng.choice(ledger.recent)
-                r = c.call("claim", agent=agent, task=pick)
+                r = c.call("claim", agent=agent, task=pick, paths=paths)
             if not r["ok"]:
-                continue  # TASK_TAKEN, NO_OPEN_TASKS: someone else has it, which is fine
+                if r.get("code") == "PATH_LOCKED":
+                    with ledger.lock:
+                        ledger.lock_conflicts_refused += 1
+                continue  # TASK_TAKEN, NO_OPEN_TASKS, PATH_LOCKED: fine, try something else
             target = r["task"]["id"]
             with ledger.lock:
-                ledger.on_claim(target, agent, r["lease_expiry"])
+                ledger.on_claim(target, agent, r["lease_expiry"], paths)
+
+            if rng.random() < 0.25:
+                extra = [rng.choice(PATH_POOL)]
+                sent = now_ms()
+                r = c.call("lock", agent=agent, task=target, paths=extra)
+                with ledger.lock:
+                    if r["ok"]:
+                        ledger.on_lock(target, agent, extra, sent, now_ms())
+                    elif r.get("code") == "PATH_LOCKED":
+                        ledger.lock_conflicts_refused += 1
 
             for k in range(rng.randint(0, 2)):
                 if not note(c, ledger, "note", agent, target, f"{agent} note {k} on {target}"):
@@ -177,6 +258,10 @@ def worker(port: int, agent: str, ledger: Ledger, rng: random.Random) -> None:
             action = rng.random()
             if action < 0.6:
                 summary = f"{agent} finished {target}"
+                with ledger.lock:
+                    h = ledger.holds.get(target)
+                    if h and h.agent == agent:
+                        h.release_sent = True  # completing also ends the hold and its locks
                 r = c.call("complete", agent=agent, task=target, text=summary)
                 if r["ok"]:
                     with ledger.lock:
@@ -254,6 +339,26 @@ def check_reclaim(server: Server, started: float, lease_ms: int) -> list[str]:
         time.sleep(0.02)
 
 
+def check_no_leaked_locks(server: Server, ledger: Ledger, rnd: int) -> list[str]:
+    """Run right after check_reclaim, when nothing is held. Any lock still in the trie now is a
+    leak (a task that stopped being held without releasing its paths), and would refuse every
+    agent forever. Prove there is none by locking the whole repo, "/", then releasing it."""
+    c = server.connect()
+    agent = f"r{rnd}-probe"
+    r = c.call("create", title=f"{agent} lock probe")
+    tid = r["task"]["id"]
+    with ledger.lock:
+        ledger.created[tid] = f"{agent} lock probe"
+    r = c.call("claim", agent=agent, task=tid, paths=["/"])
+    if not r["ok"]:
+        return [f"nothing is held, yet locking '/' was refused: {r.get('message')}"]
+    with ledger.lock:
+        ledger.on_claim(tid, agent, r["lease_expiry"], ["/"])
+    if not note(c, ledger, "release", agent, tid, "probe done"):
+        return [f"the lock probe could not release task {tid}"]
+    return []
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--kills", type=int, default=100, help="rounds of load + kill -9 (default 100)")
@@ -293,7 +398,8 @@ def main() -> int:
         if "truncated a torn tail" in "".join(server.log):
             torn_seen += 1
 
-        bad = check_state(server, ledger) or check_reclaim(server, started, args.lease_ms)
+        bad = (check_state(server, ledger) or check_reclaim(server, started, args.lease_ms)
+               or check_no_leaked_locks(server, ledger, rnd))
         if bad:
             return fail(rnd, server, bad)
 
@@ -328,7 +434,8 @@ def main() -> int:
             print(f"  {rnd} kills: {len(ledger.created)} creates, {ledger.claims} claims "
                   f"({ledger.expiries_seen} after an expiry, {ledger.takeovers_after_release} after a "
                   f"release), {len(ledger.completed)} completes, "
-                  f"{sum(map(len, ledger.notes_acked.values()))} notes acknowledged")
+                  f"{sum(map(len, ledger.notes_acked.values()))} notes acknowledged, "
+                  f"{ledger.lock_conflicts_refused} PATH_LOCKED")
 
     # Every injected torn tail must have been found and cut off by the following restart.
     if torn_seen != torn_injected:
@@ -339,7 +446,8 @@ def main() -> int:
           f"{len(ledger.created)} creates, {ledger.claims} claims ({ledger.expiries_seen} after an "
           f"expiry, {ledger.takeovers_after_release} after a release), "
           f"{len(ledger.completed)} completes, "
-          f"{sum(map(len, ledger.notes_acked.values()))} notes acknowledged; "
+          f"{sum(map(len, ledger.notes_acked.values()))} notes acknowledged, "
+          f"{ledger.lock_conflicts_refused} PATH_LOCKED refusals; "
           f"{torn_injected} torn tails cut off.")
     shutil.rmtree(workdir)
     return 0
