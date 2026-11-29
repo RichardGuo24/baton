@@ -2,6 +2,8 @@
 
 #include <unordered_map>
 
+#include "baton/path_trie.h"
+
 namespace baton {
 
 using nlohmann::json;
@@ -99,6 +101,15 @@ Request parse_request(std::string_view line) {
         for (const auto& p : *it) {
             if (!p.is_string() || p.get<std::string>().empty())
                 throw ProtocolError(req.req_id, "'paths' must contain non-empty strings");
+            // ".." would let "src/../secrets" land on a different lock-trie node than "secrets"
+            // and slip past its lock. Paths are relative to the repo root, so there's no need.
+            for (const std::string& seg : split_path(p.get<std::string>())) {
+                if (seg == "..") {
+                    throw ProtocolError(req.req_id,
+                                        "paths must not contain '..'; give them relative to the "
+                                        "repo root, like src/parser/");
+                }
+            }
             req.paths.push_back(p.get<std::string>());
         }
     }

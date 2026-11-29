@@ -65,3 +65,12 @@ TEST(Protocol, ResponsesAreSingleJsonLines) {
     EXPECT_EQ(e["code"], "PATH_LOCKED");
     EXPECT_EQ(e["held_by"]["task"], 3);
 }
+
+TEST(Protocol, PathsWithDotDotAreRejected) {
+    EXPECT_THROW(parse_request(R"({"op":"claim","agent":"a","paths":["src/../secrets"]})"),
+                 ProtocolError);
+    EXPECT_THROW(parse_request(R"({"op":"lock","agent":"a","task":1,"paths":[".."]})"),
+                 ProtocolError);
+    // A name that merely contains dots is fine.
+    EXPECT_NO_THROW(parse_request(R"({"op":"claim","agent":"a","paths":["a..b/.hidden"]})"));
+}
