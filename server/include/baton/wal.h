@@ -81,9 +81,17 @@ class WalWriter {
 
     size_t pending_bytes() const { return buffer_.size(); }
 
+    // Totals since open, printed at shutdown. Their ratio shows group commit working: with many
+    // clients, records_synced() is many times fsyncs().
+    uint64_t records_synced() const { return records_synced_; }
+    uint64_t fsyncs() const { return fsyncs_; }
+
    private:
     int fd_ = -1;
     std::string buffer_;
+    uint64_t pending_records_ = 0;
+    uint64_t records_synced_ = 0;
+    uint64_t fsyncs_ = 0;
 };
 
 struct ReplayResult {

@@ -5,8 +5,8 @@
 //
 // Write path used by the server for every mutating request:
 //   1. prepare(req, now)  -> validate against current state, build a Mutation (or an error)
-//   2. wal.append(to_record(mutation)); ... wal.sync()
-//   3. apply(mutation)    -> change state, return the response body
+//   2. apply(mutation)    -> change state, return the response body (held, not sent yet)
+//   3. wal.append(to_record(mutation)); once per loop iteration: wal.sync(), then send replies
 // Replay on startup calls apply() on every logged Mutation, in order, through the same code.
 
 #include <nlohmann/json.hpp>

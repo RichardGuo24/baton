@@ -227,7 +227,10 @@ WalWriter::~WalWriter() {
     if (fd_ >= 0) ::close(fd_);
 }
 
-void WalWriter::append(const Record& r) { buffer_ += encode_record(r); }
+void WalWriter::append(const Record& r) {
+    buffer_ += encode_record(r);
+    pending_records_ += 1;
+}
 
 void WalWriter::sync() {
     // Nothing appended this iteration (only reads or errors): no write, no fsync. Everything
@@ -270,6 +273,9 @@ void WalWriter::sync() {
 
     // Clear only after success. If we threw above, the process is about to exit anyway.
     buffer_.clear();
+    fsyncs_ += 1;
+    records_synced_ += pending_records_;
+    pending_records_ = 0;
 }
 
 // ---------------------------------------------------------------------------------------------

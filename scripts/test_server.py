@@ -23,8 +23,10 @@ import struct
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import unittest
+import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -41,22 +43,29 @@ SERVER_ENV.setdefault("ASAN_OPTIONS", "detect_stack_use_after_return=0")
 class Server:
     """A baton-server child process on a free port."""
 
-    def __init__(self) -> None:
+    def __init__(self, wal: str | None = None) -> None:
+        """In memory (--no-wal) by default; pass a path to run durably on that log."""
+        storage = ["--wal", wal] if wal else ["--no-wal"]
         self.proc = subprocess.Popen(
-            [SERVER, "--host", "127.0.0.1", "--port", "0", "--no-wal"],
+            [SERVER, "--host", "127.0.0.1", "--port", "0", *storage],
             stderr=subprocess.PIPE,
             text=True,
             env=SERVER_ENV,
         )
         assert self.proc.stderr is not None
-        line = self.proc.stderr.readline()  # "listening on 127.0.0.1:PORT ..."
-        m = re.search(r"listening on [\d.]+:(\d+)", line)
-        if not m:
-            self.proc.kill()
-            raise RuntimeError(f"server did not start: {line!r}")
+        # With a WAL, "replayed N records ..." comes first. Read until "listening on HOST:PORT".
+        self.log: list[str] = []
+        m = None
+        while m is None:
+            line = self.proc.stderr.readline()
+            if not line:  # the server exited before listening
+                self.proc.wait(timeout=10)
+                self.proc.stderr.close()
+                raise ServerDidNotStart(self.proc.returncode, "".join(self.log))
+            self.log.append(line)
+            m = re.search(r"listening on [\d.]+:(\d+)", line)
         self.port = int(m.group(1))
         # Keep draining stderr so the server can never block on a full pipe.
-        self.log: list[str] = []
         self.clients: list[Client] = []
         threading.Thread(target=self._drain, daemon=True).start()
 
@@ -64,19 +73,27 @@ class Server:
         assert self.proc.stderr is not None
         for line in self.proc.stderr:
             self.log.append(line)
+        self.proc.stderr.close()  # EOF: the server exited
 
     def connect(self) -> Client:
         c = Client(self.port)
         self.clients.append(c)
         return c
 
-    def stop(self) -> int:
+    def stop(self, sig: int = signal.SIGTERM) -> int:
         if self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGTERM)
+            self.proc.send_signal(sig)
         code = self.proc.wait(timeout=10)
         for c in self.clients:
             c.close()
         return code
+
+
+class ServerDidNotStart(Exception):
+    def __init__(self, code: int, log: str) -> None:
+        super().__init__(f"server exited with {code} before listening:\n{log}")
+        self.code = code
+        self.log = log
 
 
 class Client:
@@ -319,6 +336,165 @@ class ServerTest(unittest.TestCase):
         clients[0].call("list")
         # tearDown sends SIGTERM and checks the exit code is 0 with no sanitizer reports.
         del clients
+
+
+# ---------------------------------------------------------------------------------------------
+# Durable mode: the same server with --wal. Each test gets its own log in a temp directory and
+# restarts the server on it, sometimes with kill -9, sometimes after damaging the file.
+# ---------------------------------------------------------------------------------------------
+
+RECORD_CREATE = 1
+
+
+def encode_record(rtype: int, payload: bytes) -> bytes:
+    """The WAL record layout from docs/design.md, built independently of the C++ code."""
+    body = bytes([rtype]) + payload
+    return struct.pack("<II", len(body), zlib.crc32(body)) + body
+
+
+def decode_log(data: bytes) -> list[tuple[int, dict]]:
+    """Parse a whole log; asserts every record is intact."""
+    out, off = [], 0
+    while off < len(data):
+        length, crc = struct.unpack_from("<II", data, off)
+        body = data[off + 8 : off + 8 + length]
+        assert len(body) == length, "short record"
+        assert zlib.crc32(body) == crc, "crc mismatch"
+        out.append((body[0], json.loads(body[1:])))
+        off += 8 + length
+    return out
+
+
+def task_summary(server: Server) -> list[tuple]:
+    """State that must survive a restart (lease_expires_in_ms changes, so leave it out)."""
+    tasks = server.connect().call("list")["tasks"]
+    return [(t["id"], t["title"], t["state"], t.get("holder"), t.get("summary")) for t in tasks]
+
+
+class WalTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.wal = os.path.join(self.dir.name, "baton.wal")
+        self.servers: list[Server] = []
+
+    def tearDown(self) -> None:
+        for s in self.servers:
+            if s.proc.poll() is None:
+                s.stop()
+            log = "".join(s.log)
+            self.assertNotIn("ERROR: AddressSanitizer", log, log)
+            self.assertNotIn("runtime error:", log, log)
+        self.dir.cleanup()
+
+    def start(self) -> Server:
+        s = Server(wal=self.wal)
+        self.servers.append(s)
+        return s
+
+    def stop(self, s: Server, sig: int = signal.SIGTERM) -> str:
+        code = s.stop(sig)
+        if sig == signal.SIGTERM:
+            self.assertEqual(code, 0, "".join(s.log))
+        time.sleep(0.05)  # let the drain thread pick up the last lines
+        return "".join(s.log)
+
+    def make_some_state(self, s: Server) -> None:
+        a = s.connect()
+        for title in ("one", "two", "three"):
+            self.assertTrue(a.call("create", title=title)["ok"])
+        self.assertTrue(a.call("claim", agent="agent-a", task=1)["ok"])
+        self.assertTrue(a.call("complete", agent="agent-a", task=1, text="finished")["ok"])
+        self.assertTrue(a.call("claim", agent="agent-b", task=2)["ok"])
+
+    def test_state_survives_clean_restart(self) -> None:
+        s = self.start()
+        self.make_some_state(s)
+        before = task_summary(s)
+        self.stop(s)
+        s2 = self.start()
+        self.assertIn("replayed 6 records", "".join(s2.log))  # 3 creates, 2 claims, 1 complete
+        self.assertEqual(task_summary(s2), before)
+        # The next id continues after the replayed ones instead of reusing 1.
+        self.assertEqual(s2.connect().call("create", title="four")["task"]["id"], 4)
+
+    def test_state_survives_kill_9(self) -> None:
+        s = self.start()
+        self.make_some_state(s)
+        before = task_summary(s)
+        self.stop(s, signal.SIGKILL)  # no shutdown code runs at all
+        self.assertEqual(task_summary(self.start()), before)
+
+    def test_log_format_matches_the_design_doc(self) -> None:
+        # Decoding with Python's zlib.crc32 checks the C++ CRC against an independent one.
+        s = self.start()
+        s.connect().call("create", title="hello")
+        self.stop(s)
+        records = decode_log(Path(self.wal).read_bytes())
+        self.assertEqual(len(records), 1)
+        rtype, payload = records[0]
+        self.assertEqual(rtype, RECORD_CREATE)
+        self.assertEqual(payload["title"], "hello")
+        self.assertEqual(payload["id"], 1)
+
+    def test_torn_tail_is_cut_off_on_restart(self) -> None:
+        s = self.start()
+        self.make_some_state(s)
+        before = task_summary(s)
+        self.stop(s, signal.SIGKILL)
+        good_size = os.path.getsize(self.wal)
+        # Simulate dying halfway through writing a record: append the first part of one.
+        torn = encode_record(RECORD_CREATE, b'{"id":4,"title":"lost","description":"","ts":0}')
+        with open(self.wal, "ab") as f:
+            f.write(torn[: len(torn) // 2])
+        s2 = self.start()
+        self.assertIn("truncated a torn tail", "".join(s2.log))
+        self.assertEqual(os.path.getsize(self.wal), good_size)
+        self.assertEqual(task_summary(s2), before)
+        s2.connect().call("create", title="four")
+        self.stop(s2)
+        # New records went right after the good ones: the next restart is clean.
+        s3 = self.start()
+        self.assertNotIn("truncated", "".join(s3.log))
+        self.assertEqual(len(task_summary(s3)), 4)
+
+    def test_damaged_log_refuses_to_start(self) -> None:
+        s = self.start()
+        self.make_some_state(s)
+        self.stop(s)
+        data = bytearray(Path(self.wal).read_bytes())
+        data[12] ^= 0xFF  # inside the first record's payload; four good records follow
+        Path(self.wal).write_bytes(bytes(data))
+        with self.assertRaises(ServerDidNotStart) as ctx:
+            self.start()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("Refusing to start", ctx.exception.log)
+        self.assertEqual(Path(self.wal).read_bytes(), bytes(data))  # left untouched
+
+    def test_group_commit_covers_a_batch_with_one_fsync(self) -> None:
+        s = self.start()
+        c = s.connect()
+        n = 50
+        # One write, so the whole batch lands in one read() and one loop iteration.
+        c.send_raw(b"".join(
+            (json.dumps({"req_id": i, "op": "create", "title": f"t{i}"}) + "\n").encode()
+            for i in range(n)
+        ))
+        for i in range(n):
+            self.assertEqual(c.recv()["req_id"], i)
+        log = self.stop(s)
+        m = re.search(r"wal: (\d+) records in (\d+) fsyncs", log)
+        self.assertIsNotNone(m, log)
+        records, fsyncs = int(m.group(1)), int(m.group(2))
+        self.assertEqual(records, n)
+        # Normally 1. Allow a few in case the kernel split the data across reads.
+        self.assertLessEqual(fsyncs, 5, log)
+
+    def test_reads_and_errors_do_not_fsync(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("list")
+        self.assertFalse(c.call("claim", agent="a", task=99)["ok"])
+        self.assertIn("wal: 0 records in 0 fsyncs", self.stop(s))
 
 
 if __name__ == "__main__":

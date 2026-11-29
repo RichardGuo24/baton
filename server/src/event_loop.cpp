@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <cstring>  // strerror
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 #include "baton/mutation.h"
@@ -287,11 +288,22 @@ void Server::handle_line(Connection& c, std::string_view line) {
                 reply = error_response(req_id, err->code, err->message, err->extra);
             } else {
                 const Mutation& m = std::get<Mutation>(p);
-                // Log first, then change memory: the usual write-ahead order. The record is only
-                // buffered here; the fsync happens once for the whole iteration. Applying now, not
-                // after the fsync, is what lets the next request in this batch see this change.
-                if (wal_) wal_->append(to_record(m));
+                // Order: encode, apply, append.
+                //  - Encode first because it is the step that can fail on bad input, and it
+                //    changes nothing. Failing here leaves memory and log both untouched.
+                //  - Apply before append so that if apply() ever throws, the record never reaches
+                //    the log. apply() is deterministic, so a logged record that threw live would
+                //    throw again on every replay and the server could never restart.
+                //  - Append only copies bytes into the WAL buffer and cannot fail short of running
+                //    out of memory.
+                // This is still write-AHEAD where it matters: no reply leaves until the fsync in
+                // commit_and_release_replies(). Applying now, not after the fsync, is what lets
+                // the next request in this batch see this change (see "the double claim" in
+                // docs/walkthrough-week1.md).
+                std::optional<Record> record;
+                if (wal_) record = to_record(m);
                 reply = ok_response(req_id, store_.apply(m));
+                if (record) wal_->append(*record);
             }
         }
     } catch (const ProtocolError& e) {
@@ -308,13 +320,14 @@ void Server::handle_line(Connection& c, std::string_view line) {
 }
 
 void Server::commit_and_release_replies() {
-    if (held_.empty()) return;
-
     // Step 5: the group-commit point. One fsync makes every record appended this iteration
     // durable. If it throws, the exception leaves run(): memory already contains changes that
     // may not be on disk, and the only safe thing is to stop and let replay rebuild from the log.
     // The held replies are dropped, so no client is ever told "ok" about a lost change.
+    // Checked separately from held_ on purpose: every appended record today comes with a held
+    // reply, but week 3's lease expiry appends records that no client is waiting on.
     if (wal_ && wal_->pending_bytes() > 0) wal_->sync();
+    if (held_.empty()) return;
 
     // Step 6: release replies in arrival order. Every reply, including reads and errors, waited
     // for the fsync, so a client can never see state that a crash could still take back, and

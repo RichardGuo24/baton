@@ -62,6 +62,8 @@ int main(int argc, char** argv) {
         baton::WalWriter wal(config.wal_path);
         baton::Server server(config, store, &wal, clock);
         server.run();
+        std::cerr << "wal: " << wal.records_synced() << " records in " << wal.fsyncs()
+                  << " fsyncs\n";
     } catch (const std::exception& e) {
         std::cerr << "baton-server: " << e.what() << "\n";
         return 1;

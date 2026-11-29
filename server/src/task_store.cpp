@@ -220,8 +220,17 @@ std::vector<ExpireM> TaskStore::collect_expired(TimeMs now) {
 }
 
 void TaskStore::rearm_leases(TimeMs now) {
-    (void)now;
-    todo("TaskStore::rearm_leases");
+    // Heartbeats are not logged, so the lease expiry a task replays with is whatever its claim
+    // recorded, possibly long past. Give every held task a fresh full lease from restart time: a
+    // live agent keeps it with its next heartbeat, a dead one loses it one lease later.
+    //
+    // Week 2 only needs the expiry field set, so that main can call this after replay. Leases do
+    // not expire until week 3, which also pushes each one onto the heap here.
+    for (auto& [id, t] : tasks_) {
+        if (t.state != TaskState::Claimed) continue;
+        t.lease_expiry = now + kLeaseMs;
+        // TODO(week 3): t.lease_gen += 1; leases_.push(t.lease_expiry, id, t.lease_gen);
+    }
 }
 
 const Task* TaskStore::find(TaskId id) const {
