@@ -162,7 +162,7 @@ TEST(Wal, SyncFailureThrows) {
     EXPECT_THROW(w.sync(), WalError);
 }
 
-TEST(Wal, DISABLED_WriterThenReplay) {
+TEST(Wal, WriterThenReplay) {
     std::string p = temp_path("replay");
     fs::remove(p);
     {
@@ -180,14 +180,14 @@ TEST(Wal, DISABLED_WriterThenReplay) {
     fs::remove(p);
 }
 
-TEST(Wal, DISABLED_MissingFileIsEmptyLog) {
+TEST(Wal, MissingFileIsEmptyLog) {
     std::string p = temp_path("missing");
     fs::remove(p);
     ReplayResult r = replay_wal(p);
     EXPECT_TRUE(r.records.empty());
 }
 
-TEST(Wal, DISABLED_TornTailIsTruncated) {
+TEST(Wal, TornTailIsTruncated) {
     std::string p = temp_path("torn");
     fs::remove(p);
     std::string good = encode_record(Record{RecordType::Create, "ok"});
@@ -204,7 +204,7 @@ TEST(Wal, DISABLED_TornTailIsTruncated) {
     fs::remove(p);
 }
 
-TEST(Wal, DISABLED_CorruptionInTheMiddleThrows) {
+TEST(Wal, CorruptionInTheMiddleThrows) {
     std::string p = temp_path("middle");
     fs::remove(p);
     std::string a = encode_record(Record{RecordType::Create, "one"});
@@ -215,5 +215,85 @@ TEST(Wal, DISABLED_CorruptionInTheMiddleThrows) {
         f << a << b;
     }
     EXPECT_THROW(replay_wal(p), WalError);
+    fs::remove(p);
+}
+
+namespace {
+void write_file(const std::string& p, const std::string& bytes) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << bytes;
+}
+}  // namespace
+
+TEST(Wal, EmptyFileIsEmptyLog) {
+    std::string p = temp_path("empty");
+    write_file(p, "");
+    ReplayResult r = replay_wal(p);
+    EXPECT_TRUE(r.records.empty());
+    EXPECT_FALSE(r.truncated_tail);
+    fs::remove(p);
+}
+
+// A last record with every byte present but a bit flipped (the crash left stale data in its last
+// page) is a torn tail too, as long as nothing valid follows it.
+TEST(Wal, CorruptLastRecordIsTruncated) {
+    std::string p = temp_path("corrupt_tail");
+    std::string good = encode_record(Record{RecordType::Create, "ok"});
+    std::string bad = encode_record(Record{RecordType::Create, "flipped"});
+    bad.back() ^= 0x01;
+    write_file(p, good + bad);
+    ReplayResult r = replay_wal(p);
+    ASSERT_EQ(r.records.size(), 1u);
+    EXPECT_TRUE(r.truncated_tail);
+    EXPECT_EQ(read_all(p), good);
+    fs::remove(p);
+}
+
+// Zeros after the last record: what a file can show after a power cut if its size was updated
+// but the data blocks never were.
+TEST(Wal, ZeroFilledTailIsTruncated) {
+    std::string p = temp_path("zeros");
+    std::string good = encode_record(Record{RecordType::Create, "ok"});
+    write_file(p, good + std::string(4096, '\0'));
+    ReplayResult r = replay_wal(p);
+    ASSERT_EQ(r.records.size(), 1u);
+    EXPECT_TRUE(r.truncated_tail);
+    EXPECT_EQ(read_all(p), good);
+    fs::remove(p);
+}
+
+// The case decode_record can't resolve alone: a length field damaged in the middle of the log
+// so it points past the end of the file. Taken alone it looks like a torn write, but the records
+// after it are intact, so replay must refuse instead of truncating them away.
+TEST(Wal, DamagedLengthInTheMiddleThrows) {
+    std::string p = temp_path("bad_len");
+    std::string a = encode_record(Record{RecordType::Create, "one"});
+    std::string b = encode_record(Record{RecordType::Create, "two"});
+    std::string c = encode_record(Record{RecordType::Create, "three"});
+    b[2] = 0x7f;  // len now claims ~8 MB
+    write_file(p, a + b + c);
+    EXPECT_THROW(replay_wal(p), WalError);
+    EXPECT_EQ(read_all(p), a + b + c);  // refusing must not modify the file
+    fs::remove(p);
+}
+
+// After a torn tail is cut off, a restarted server appends new records and the next replay sees
+// old + new with nothing in between. This is the full crash-restart-crash cycle on one file.
+TEST(Wal, AppendAfterTruncationReplaysCleanly) {
+    std::string p = temp_path("cycle");
+    std::string good = encode_record(Record{RecordType::Create, "before crash"});
+    std::string torn = encode_record(Record{RecordType::Note, "never acked"});
+    write_file(p, good + torn.substr(0, 5));
+    ASSERT_TRUE(replay_wal(p).truncated_tail);
+    {
+        WalWriter w(p);
+        w.append(Record{RecordType::Create, "after restart"});
+        w.sync();
+    }
+    ReplayResult r = replay_wal(p);
+    ASSERT_EQ(r.records.size(), 2u);
+    EXPECT_EQ(r.records[0].payload, "before crash");
+    EXPECT_EQ(r.records[1].payload, "after restart");
+    EXPECT_FALSE(r.truncated_tail);
     fs::remove(p);
 }

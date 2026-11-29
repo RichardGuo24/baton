@@ -1,7 +1,7 @@
 #include "baton/wal.h"
 
 #include <fcntl.h>   // open
-#include <unistd.h>  // write, fsync, close
+#include <unistd.h>  // read, write, fsync, close, ftruncate
 
 #include <array>
 #include <cerrno>
@@ -130,8 +130,7 @@ DecodeResult decode_record(std::string_view buf) {
     //
     // Note the ambiguity: a length field damaged in the MIDDLE of the log could also claim more
     // bytes than remain, and would look like a torn tail here. decode_record can't tell the two
-    // apart on its own; replay (step 3) decides what to do, and the design doc treats any bad
-    // record at the end of the file as a torn tail.
+    // apart on its own; replay_wal resolves it by scanning for valid records further on.
     if (buf.size() - kRecordHeaderBytes < len) {
         result.status = DecodeStatus::Incomplete;
         return result;
@@ -273,9 +272,114 @@ void WalWriter::sync() {
     buffer_.clear();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Replay
+//
+// Read the whole log, decode records front to back, and stop at the first one that isn't Ok.
+// Everything before that point is the log. What follows it is either:
+//
+//   a torn tail: the crash happened during the last sync(), so the end of the file holds part
+//     of a batch that was never fsync'd, and no client heard "ok" for it. Normal; cut it off.
+//
+//   real damage: a bad record with good records AFTER it. A crash only ever damages the end of
+//     the file, so this is disk corruption or a bug. Those later records may have been
+//     acknowledged, and dropping them would silently lose committed work. Refuse to start.
+//
+// How we tell them apart: scan forward from the bad spot, trying to decode a record at every
+// byte offset. If any valid record turns up, it's damage. This also covers the case decode_record
+// can't resolve alone: a length field damaged so it points past the end of the file looks just
+// like a torn write, but the records after it are still there for the scan to find.
+//
+// Could the scan find a "valid record" by accident? It would need the stored CRC to match,
+// roughly 1 in 4 billion per offset. And it can't lock onto a fake record inside a JSON payload:
+// a real header's length bytes include 0x00 (every record is far below 16 MiB), and the JSON
+// encoder never emits a raw NUL byte.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// Read the whole file into memory. read() may return fewer bytes than asked (a "short read") even
+// on a regular file, so we loop until it returns 0, which means end of file.
+std::string read_whole_file(int fd, const std::string& path) {
+    std::string data;
+    char chunk[64 * 1024];
+    for (;;) {
+        ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            throw_errno("cannot read WAL", path);
+        }
+        if (n == 0) return data;
+        data.append(chunk, static_cast<size_t>(n));
+    }
+}
+
+// Cut the file back to `size` bytes and make that durable before anything is appended.
+//
+// Why fsync here: if the truncation were only in the page cache and we crashed again, the old
+// garbage tail could come back, now sitting BEFORE the new records we appended. The next
+// replay would see damage in the middle and refuse to start.
+void truncate_durably(const std::string& path, uint64_t size) {
+    int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) throw_errno("cannot open WAL to truncate", path);
+    if (::ftruncate(fd, static_cast<off_t>(size)) != 0 || ::fsync(fd) != 0) {
+        int err = errno;
+        ::close(fd);
+        errno = err;
+        throw_errno("cannot truncate WAL", path);
+    }
+    ::close(fd);
+}
+
+}  // namespace
+
 ReplayResult replay_wal(const std::string& path) {
-    (void)path;
-    todo("replay_wal");
+    ReplayResult result;
+
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        // No log yet: first start. That's an empty log, not an error.
+        if (errno == ENOENT) return result;
+        throw_errno("cannot open WAL", path);
+    }
+    std::string data;
+    try {
+        data = read_whole_file(fd, path);
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+    ::close(fd);
+
+    std::string_view rest(data);
+    size_t off = 0;
+    while (off < data.size()) {
+        DecodeResult d = decode_record(rest.substr(off));
+        if (d.status != DecodeStatus::Ok) break;
+        result.records.push_back(std::move(d.record));
+        off += d.consumed;
+    }
+    result.valid_bytes = off;
+
+    if (off == data.size()) return result;  // clean end: every byte was part of a good record
+
+    // Something bad starts at `off`. Is there a valid record anywhere after it?
+    for (size_t probe = off + 1; probe + kRecordHeaderBytes < data.size(); ++probe) {
+        if (decode_record(rest.substr(probe)).status == DecodeStatus::Ok) {
+            throw WalError("The write-ahead log " + path + " is damaged at byte " +
+                           std::to_string(off) + ", and valid records follow at byte " +
+                           std::to_string(probe) +
+                           ", so this is not a torn write from a crash. Refusing to start rather "
+                           "than drop records that may have been acknowledged. Restore the log "
+                           "from a backup, or truncate it to " +
+                           std::to_string(off) + " bytes to accept losing everything after that.");
+        }
+    }
+
+    // Nothing valid after it: a torn tail. Cut it off so new records start on a clean boundary.
+    truncate_durably(path, off);
+    result.truncated_tail = true;
+    return result;
 }
 
 }  // namespace baton

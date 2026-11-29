@@ -92,10 +92,10 @@ struct ReplayResult {
     bool truncated_tail = false;  // true if a torn/corrupt final record was cut off
 };
 
-// TODO(richard): read the whole log (a missing file means an empty log).
-//  - Incomplete or Corrupt record at the very end of the file: truncate the file to valid_bytes
-//    (ftruncate) and return what was read. This is the normal crash case.
-//  - Corrupt record followed by more data: real damage. Throw WalError rather than guess.
+// Reads the whole log (a missing file means an empty log).
+//  - A bad record (Incomplete or Corrupt) with no valid record anywhere after it is a torn tail
+//    from a crash: truncate the file to valid_bytes (ftruncate + fsync) and return what was read.
+//  - A bad record followed by any valid record is real damage: throw WalError rather than guess.
 ReplayResult replay_wal(const std::string& path);
 
 }  // namespace baton

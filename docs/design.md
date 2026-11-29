@@ -186,11 +186,11 @@ The rule is: no reply leaves the server until every change it depends on has bee
 **Recovery on startup**
 
 1. Open the log and read records in order.
-2. For each record, check `len` and `crc32`. A short or corrupt record at the end is a torn write from the crash: truncate the file at that point and stop.
+2. For each record, check `len` and `crc32`. Stop at the first short or corrupt record. If no valid record exists anywhere after it, it is a torn write from the crash: truncate the file at that point (`ftruncate`, then `fsync` so the garbage cannot come back in front of new records) and stop.
 3. Decode each valid record into a `Mutation` and `apply()` it, the same function the live server uses.
 4. Give every Claimed task a fresh lease, rebuild the heap, then start accepting connections.
 
-A corrupt record in the middle of the file (not the tail) means real disk damage; the server refuses to start rather than guess.
+A bad record with a valid record anywhere after it means real disk damage; the server refuses to start rather than guess. Replay finds this by trying to decode a record at every byte offset after the bad spot. A plain "corrupt record followed by more bytes" rule is not enough: a length field damaged in the middle can point past the end of the file and look exactly like a torn tail, while the records after it are intact and may have been acknowledged.
 
 ## Failure scenarios
 
