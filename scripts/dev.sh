@@ -4,13 +4,15 @@
 #   scripts/dev.sh build            configure + build (Debug, ASan + UBSan, like CI)
 #   scripts/dev.sh test             build, then unit, end-to-end, smoke and a short crash test
 #   scripts/dev.sh crash [ARGS]     build, then the kill -9 crash test (default 100 kills)
+#   scripts/dev.sh bench [ARGS]     Release build (no sanitizers), then scripts/bench.py
 #   scripts/dev.sh server [ARGS]    run baton-server on port 7000, reachable from the Mac
 #   scripts/dev.sh shell            interactive shell in the container
 #   scripts/dev.sh clean            delete the build volume (next build starts from scratch)
 #
 # Layout inside the container:
 #   /baton   the repo, bind-mounted from the Mac (edits show up immediately)
-#   /build   the build directory, in a named Docker volume
+#   /build   the build directory (Debug + sanitizers), in a named Docker volume
+#   /build-release   a separate Release build for benchmarks, in its own volume
 #
 # Why the build directory is a volume and not ./build in the repo: the Mac has its own ./build
 # (library + unit tests only), and mixing Linux and macOS object files in one directory breaks both.
@@ -21,6 +23,7 @@ set -euo pipefail
 
 IMAGE=baton-dev
 VOLUME=baton-build
+RELEASE_VOLUME=baton-build-release
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if ! docker info >/dev/null 2>&1; then
@@ -42,7 +45,7 @@ run() {
     # The ${a[@]+"${a[@]}"} form expands an empty array to nothing; plain "${a[@]}" is an
     # "unbound variable" error under set -u in bash 3.2, which is what macOS ships.
     docker run --rm ${tty[@]+"${tty[@]}"} \
-        -v "$REPO:/baton" -v "$VOLUME:/build" \
+        -v "$REPO:/baton" -v "$VOLUME:/build" -v "$RELEASE_VOLUME:/build-release" \
         -w /baton ${DOCKER_ARGS[@]+"${DOCKER_ARGS[@]}"} "$IMAGE" "$@"
 }
 DOCKER_ARGS=()
@@ -64,6 +67,13 @@ shift || true
 case "$cmd" in
     build) run bash -c "$BUILD" ;;
     test) run bash -c "$TEST" ;;
+    bench)
+        # Release: optimized, no sanitizers, so the numbers measure Baton and not ASan.
+        run bash -c "cmake -S /baton -B /build-release -DCMAKE_BUILD_TYPE=Release \
+            -DBATON_SANITIZE=OFF -DBATON_BUILD_TESTS=OFF >/dev/null \
+            && cmake --build /build-release -j\"\$(nproc)\" \
+            && BATON_SERVER=/build-release/server/baton-server python3 scripts/bench.py $*"
+        ;;
     crash) run bash -c "$BUILD && BATON_SERVER=/build/server/baton-server python3 scripts/crash_test.py $*" ;;
     server)
         # Listen on 0.0.0.0 inside the container and publish port 7000, so the shim or
@@ -75,12 +85,12 @@ case "$cmd" in
         ;;
     shell) run bash ;;
     clean)
-        docker volume rm -f "$VOLUME" >/dev/null
+        docker volume rm -f "$VOLUME" "$RELEASE_VOLUME" >/dev/null
         docker rmi -f "$IMAGE" >/dev/null 2>&1 || true
         echo "Removed the build volume and the dev image."
         ;;
     *)
-        echo "usage: scripts/dev.sh [build|test|crash [ARGS]|server [ARGS]|shell|clean]" >&2
+        echo "usage: scripts/dev.sh [build|test|crash [ARGS]|bench [ARGS]|server [ARGS]|shell|clean]" >&2
         exit 2
         ;;
 esac
