@@ -65,7 +65,8 @@ class WalError : public std::runtime_error {
 
 class WalWriter {
    public:
-    // TODO(richard): open with O_WRONLY | O_CREAT | O_APPEND. Throw WalError on failure.
+    // Opens (or creates) the log with O_WRONLY | O_APPEND. A newly created log also gets its
+    // directory fsync'd so the file itself survives a power loss. Throws WalError on failure.
     explicit WalWriter(const std::string& path);
     ~WalWriter();
     WalWriter(const WalWriter&) = delete;

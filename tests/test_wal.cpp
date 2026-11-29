@@ -95,6 +95,73 @@ TEST(Wal, DecodeTreatsZeroLengthAsCorrupt) {
     EXPECT_EQ(decode_record(zeros).status, DecodeStatus::Corrupt);
 }
 
+// append() must not touch the disk; only sync() does. That is what lets one fsync cover a batch.
+TEST(Wal, WriterBuffersUntilSync) {
+    std::string p = temp_path("buffer");
+    fs::remove(p);
+    Record a{RecordType::Create, "a"};
+    Record b{RecordType::Note, "b"};
+    {
+        WalWriter w(p);
+        EXPECT_TRUE(fs::exists(p));  // created on open
+        w.append(a);
+        w.append(b);
+        EXPECT_EQ(read_all(p).size(), 0u);  // still only in memory
+        w.sync();
+        EXPECT_EQ(w.pending_bytes(), 0u);
+        EXPECT_EQ(read_all(p), encode_record(a) + encode_record(b));
+        w.sync();  // nothing pending: a no-op, file unchanged
+        EXPECT_EQ(read_all(p), encode_record(a) + encode_record(b));
+    }
+    fs::remove(p);
+}
+
+// Unsynced records were never acknowledged, so the destructor drops them instead of writing.
+TEST(Wal, WriterDestructorDropsUnsyncedRecords) {
+    std::string p = temp_path("drop");
+    fs::remove(p);
+    {
+        WalWriter w(p);
+        w.append(Record{RecordType::Create, "never acked"});
+    }
+    EXPECT_EQ(read_all(p).size(), 0u);
+    fs::remove(p);
+}
+
+// Restarting the server reopens the same log; new records must go after the old ones (O_APPEND),
+// not overwrite them from offset 0.
+TEST(Wal, ReopenedWriterAppends) {
+    std::string p = temp_path("reopen");
+    fs::remove(p);
+    Record a{RecordType::Create, "first run"};
+    Record b{RecordType::Create, "second run"};
+    {
+        WalWriter w(p);
+        w.append(a);
+        w.sync();
+    }
+    {
+        WalWriter w(p);
+        w.append(b);
+        w.sync();
+    }
+    EXPECT_EQ(read_all(p), encode_record(a) + encode_record(b));
+    fs::remove(p);
+}
+
+TEST(Wal, WriterOpenFailureThrows) {
+    EXPECT_THROW(WalWriter("/nonexistent-dir-for-baton-tests/baton.wal"), WalError);
+}
+
+// /dev/full is a Linux device whose writes always fail with ENOSPC, so it exercises the
+// disk-full path for real: sync() must throw, not loop forever or report success.
+TEST(Wal, SyncFailureThrows) {
+    if (!fs::exists("/dev/full")) GTEST_SKIP() << "/dev/full is Linux-only";
+    WalWriter w("/dev/full");
+    w.append(Record{RecordType::Create, "x"});
+    EXPECT_THROW(w.sync(), WalError);
+}
+
 TEST(Wal, DISABLED_WriterThenReplay) {
     std::string p = temp_path("replay");
     fs::remove(p);

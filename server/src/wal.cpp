@@ -1,8 +1,12 @@
 #include "baton/wal.h"
 
-// Headers you will likely need: <fcntl.h> (open), <unistd.h> (write, fsync, close, ftruncate),
-// <cerrno> and <cstring> (strerror) for error messages.
+#include <fcntl.h>   // open
+#include <unistd.h>  // write, fsync, close
+
 #include <array>
+#include <cerrno>
+#include <cstring>  // strerror
+#include <filesystem>
 
 #include "baton/todo.h"
 
@@ -149,21 +153,125 @@ DecodeResult decode_record(std::string_view buf) {
     return result;
 }
 
+// ---------------------------------------------------------------------------------------------
+// WalWriter
+//
+// append() only copies bytes into buffer_. sync() is the one place we touch the disk: write the
+// whole buffer, then fsync. The event loop calls sync() once per iteration, after every request in
+// that iteration has been appended (group commit), and sends no reply until it returns.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// "what: path: strerror(errno)". Read errno immediately: any later libc call may overwrite it.
+[[noreturn]] void throw_errno(const std::string& what, const std::string& path) {
+    int err = errno;
+    throw WalError(what + " " + path + ": " + std::strerror(err));
+}
+
+// fsync the directory that contains `path`.
+//
+// Why: a file's name lives in its directory, not in the file. fsync(fd) makes the file's data and
+// size durable, but after a power loss a freshly created file can still be missing from the
+// directory if the directory itself was never flushed. Then the log, and every record we
+// acknowledged, would vanish. So the first time we create the log, we flush the directory too.
+// (A kill -9 doesn't need this, because the kernel's cache survives a process crash; a power cut
+// does.)
+void fsync_parent_dir(const std::string& path) {
+    std::filesystem::path dir = std::filesystem::path(path).parent_path();
+    if (dir.empty()) dir = ".";
+    // O_RDONLY is enough: fsync works on any fd, and a directory can't be opened for writing.
+    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) throw_errno("cannot open WAL directory", dir.string());
+    if (::fsync(dfd) != 0) {
+        int err = errno;
+        ::close(dfd);
+        errno = err;
+        throw_errno("cannot fsync WAL directory", dir.string());
+    }
+    ::close(dfd);
+}
+
+}  // namespace
+
 WalWriter::WalWriter(const std::string& path) {
-    (void)path;
-    todo("WalWriter::WalWriter");
+    // Flags:
+    //   O_WRONLY   we only ever write; replay opens the file separately to read it.
+    //   O_APPEND   every write() lands at the current end of the file, even if something else
+    //              moved the offset. The log only ever grows at the end.
+    //   O_CLOEXEC  don't leak the fd into child processes (good hygiene for any server fd).
+    //
+    // First try to open an existing log without O_CREAT, so we know whether we are creating it.
+    // Only a new file needs its directory entry fsync'd (see fsync_parent_dir).
+    fd_ = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (fd_ < 0 && errno == ENOENT) {
+        // O_EXCL: fail rather than silently share the file if one appeared in between.
+        // 0644: owner read/write, everyone else read (so `strings baton.wal` works for anyone).
+        fd_ = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd_ < 0) throw_errno("cannot create WAL", path);
+        try {
+            fsync_parent_dir(path);
+        } catch (...) {
+            ::close(fd_);  // the destructor won't run for a constructor that throws
+            fd_ = -1;
+            throw;
+        }
+    } else if (fd_ < 0) {
+        throw_errno("cannot open WAL", path);
+    }
 }
 
 WalWriter::~WalWriter() {
-    // TODO(richard): close fd_ if it is open.
+    // Close only. We deliberately do NOT flush buffer_ here: anything still in it was never
+    // acknowledged to a client, and a destructor has no way to report a failed write. Dropping it
+    // is the same outcome as crashing a moment earlier, which the protocol already allows.
+    if (fd_ >= 0) ::close(fd_);
 }
 
-void WalWriter::append(const Record& r) {
-    (void)r;
-    todo("WalWriter::append");
-}
+void WalWriter::append(const Record& r) { buffer_ += encode_record(r); }
 
-void WalWriter::sync() { todo("WalWriter::sync"); }
+void WalWriter::sync() {
+    // Nothing appended this iteration (only reads or errors): no write, no fsync. Everything
+    // earlier was already made durable by the previous sync().
+    if (buffer_.empty()) return;
+
+    // write() may write fewer bytes than asked: a "short write". On a regular file this is rare
+    // but allowed (a signal arriving mid-write, the disk nearly full, a size limit), so we keep
+    // calling write() on the rest until every byte is in. `off` tracks how far we've got.
+    size_t off = 0;
+    while (off < buffer_.size()) {
+        ssize_t n = ::write(fd_, buffer_.data() + off, buffer_.size() - off);
+        if (n < 0) {
+            // EINTR: a signal interrupted the call before it wrote anything. Not an error; retry.
+            if (errno == EINTR) continue;
+            // Anything else (ENOSPC disk full, EIO, ...) is fatal. Some bytes of this batch may
+            // already be in the file. That's fine: they form a torn tail, which replay cuts off,
+            // and no client was told "ok" for any of them.
+            throw_errno("write to WAL failed for", "fd " + std::to_string(fd_));
+        }
+        off += static_cast<size_t>(n);
+    }
+
+    // write() only copied the bytes into the kernel's page cache. They survive a crash of this
+    // process but not a power cut. fsync() blocks until the data (and the file's size) is on
+    // stable storage. Only after it returns may the event loop send the held replies.
+    //
+    // fsync vs fdatasync: fdatasync skips metadata like timestamps but still flushes the file size,
+    // which is all an append needs, so it would be slightly cheaper. We use fsync, as the design
+    // doc says; switching is a candidate for the week 5 benchmarks.
+    //
+    // No retry on failure. After a failed fsync, Linux may have dropped the dirty pages and marked
+    // them clean, so a second fsync can "succeed" without the data ever reaching disk
+    // (PostgreSQL's 2018 "fsyncgate"). The caller must treat this as fatal: exit, then recover
+    // from what is actually on disk.
+    //
+    // That includes EINTR: unlike write(), fsync on a Linux regular file isn't interrupted by
+    // signals, so we don't special-case it. Every failure is fatal; that's the simple rule.
+    if (::fsync(fd_) != 0) throw_errno("fsync of WAL failed for", "fd " + std::to_string(fd_));
+
+    // Clear only after success. If we threw above, the process is about to exit anyway.
+    buffer_.clear();
+}
 
 ReplayResult replay_wal(const std::string& path) {
     (void)path;
