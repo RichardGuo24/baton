@@ -1,4 +1,4 @@
-// Spec tests for TaskStore. Remove DISABLED_ as you implement task_store.cpp.
+// Tests for TaskStore.
 // These run prepare() + apply() directly, the same way the server does (minus the WAL).
 
 #include <gtest/gtest.h>
@@ -69,7 +69,7 @@ TEST(TaskStore, PrepareDoesNotChangeState) {
     EXPECT_EQ(s.find(1)->state, TaskState::Open);
 }
 
-TEST(TaskStore, DISABLED_ClaimLocksPathsAndConflictsAreReported) {
+TEST(TaskStore, ClaimLocksPathsAndConflictsAreReported) {
     TaskStore s;
     run(s, req(Op::Create), T0);
     run(s, req(Op::Create), T0);
@@ -86,7 +86,7 @@ TEST(TaskStore, OnlyHolderCanComplete) {
     EXPECT_EQ(s.find(1)->state, TaskState::Done);
 }
 
-TEST(TaskStore, DISABLED_CompleteReleasesLocks) {
+TEST(TaskStore, CompleteReleasesLocks) {
     TaskStore s;
     run(s, req(Op::Create), T0);
     run(s, req(Op::Create), T0);
@@ -228,14 +228,6 @@ TEST(TaskStore, CompleteErrors) {
     EXPECT_EQ(s.find(1)->summary, "shipped");
     EXPECT_EQ(s.find(1)->holder, "");
     EXPECT_EQ(error_of(s, req(Op::Complete, "a", 1), T0), ErrorCode::NotHolder);  // already done
-}
-
-TEST(TaskStore, UnsupportedOpsAreRefusedNotCrashed) {
-    TaskStore s;
-    run(s, req(Op::Create), T0);
-    run(s, req(Op::Claim, "a", 1), T0);
-    // Only lock is left unbuilt (week 4); note and release work since week 3.
-    EXPECT_EQ(error_of(s, req(Op::Lock, "a", 1, {"src/"}), T0), ErrorCode::BadRequest);
 }
 
 TEST(TaskStore, ReplayingCreateClaimCompleteRebuildsSameState) {
@@ -463,4 +455,107 @@ TEST(TaskStore, ReplayWithNotesReleaseAndExpiryRebuildsSameState) {
     EXPECT_EQ(replayed.list(std::nullopt, T0), live.list(std::nullopt, T0));
     EXPECT_EQ(replayed.find(1)->notes.size(), 2u);
     EXPECT_EQ(replayed.find(1)->state, TaskState::Open);
+}
+
+// ---- Week 4: path locks ----
+
+StoreError store_error(TaskStore& s, const Request& r, TimeMs now) {
+    PrepareResult p = s.prepare(r, now);
+    auto* err = std::get_if<StoreError>(&p);
+    EXPECT_NE(err, nullptr) << "expected an error";
+    return err ? *err : StoreError{};
+}
+
+TEST(TaskStore, PathLockedErrorSaysWhoWhatAndForHowLong) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "agent-c", 1, {"models/loader.py"}), T0);
+    StoreError e = store_error(s, req(Op::Claim, "agent-b", 2, {"models/"}), T0 + 20'000);
+    EXPECT_EQ(e.code, ErrorCode::PathLocked);
+    EXPECT_NE(e.message.find("models/ overlaps models/loader.py, which is locked by agent-c (task 1)"),
+              std::string::npos) << e.message;
+    EXPECT_NE(e.message.find("about 40 more seconds"), std::string::npos) << e.message;
+    EXPECT_NE(e.message.find("Open tasks you could take instead: 2, 3."), std::string::npos)
+        << e.message;
+    EXPECT_EQ(e.extra["held_by"]["agent"], "agent-c");
+    EXPECT_EQ(e.extra["held_by"]["task"], 1);
+    EXPECT_EQ(e.extra["held_by"]["expires_in_ms"], L - 20'000);
+    EXPECT_EQ(s.find(2)->state, TaskState::Open);  // the refused claim changed nothing
+}
+
+TEST(TaskStore, ExpiryAndReleaseFreeTheLocks) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1, {"api/"}), T0);
+    run(s, req(Op::Claim, "b", 2, {"docs/"}), T0 + 1);
+    for (const auto& e : s.collect_expired(T0 + L)) s.apply(Mutation{e});  // a dies
+    run(s, req(Op::Release, "b", 2), T0 + L);
+    run(s, req(Op::Claim, "c", 3, {"api/", "docs/"}), T0 + L);  // would fail if either were held
+}
+
+TEST(TaskStore, LockAddsPathsToAHeldTask) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1, {"src/api/"}), T0);
+    run(s, req(Op::Claim, "b", 2), T0);
+    json r = run(s, req(Op::Lock, "a", 1, {"src/models/", "src/api/"}), T0);
+    EXPECT_EQ(r["paths"], json::array({"src/api/", "src/models/"}));  // no duplicate
+    EXPECT_EQ(error_of(s, req(Op::Lock, "b", 2, {"src/"}), T0), ErrorCode::PathLocked);
+    EXPECT_EQ(error_of(s, req(Op::Lock, "b", 1, {"other/"}), T0), ErrorCode::NotHolder);
+    run(s, req(Op::Complete, "a", 1), T0);
+    run(s, req(Op::Lock, "b", 2, {"src/"}), T0);  // everything a held is free now
+}
+
+// A claim whose paths partly conflict locks none of them.
+TEST(TaskStore, RefusedClaimLocksNothing) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1, {"models/loader.py"}), T0);
+    EXPECT_EQ(error_of(s, req(Op::Claim, "b", 2, {"api/", "models/loader.py"}), T0),
+              ErrorCode::PathLocked);
+    run(s, req(Op::Claim, "c", 3, {"api/"}), T0);
+}
+
+// If memory and log ever disagreed, apply() must refuse loudly and change nothing, rather than
+// let two tasks share a path.
+TEST(TaskStore, ConflictingClaimInApplyThrowsAndChangesNothing) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1, {"src/"}), T0);
+    EXPECT_THROW(s.apply(Mutation{ClaimM{2, "b", {"src/x"}, T0 + L, T0}}), std::logic_error);
+    EXPECT_EQ(s.find(2)->state, TaskState::Open);
+    EXPECT_TRUE(s.find(2)->paths.empty());
+}
+
+TEST(TaskStore, ReplayRebuildsTheLocks) {
+    TaskStore live;
+    std::vector<Mutation> log;
+    auto step = [&](const Request& r, TimeMs now) {
+        PrepareResult p = live.prepare(r, now);
+        ASSERT_TRUE(std::holds_alternative<Mutation>(p));
+        log.push_back(std::get<Mutation>(p));
+        live.apply(log.back());
+    };
+    for (int i = 0; i < 4; ++i) step(req(Op::Create), T0);
+    step(req(Op::Claim, "a", 1, {"src/"}), T0);
+    step(req(Op::Lock, "a", 1, {"docs/"}), T0);
+    step(req(Op::Claim, "b", 2, {"tests/"}), T0);
+    step(req(Op::Complete, "b", 2), T0);
+    step(req(Op::Claim, "c", 3, {"tests/unit/"}), T0);
+
+    TaskStore replayed;
+    for (const auto& m : log) replayed.apply(from_record(to_record(m)));
+    EXPECT_EQ(replayed.list(std::nullopt, T0), live.list(std::nullopt, T0));
+    EXPECT_EQ(error_of(replayed, req(Op::Claim, "d", 4, {"src/a.cpp"}), T0), ErrorCode::PathLocked);
+    EXPECT_EQ(error_of(replayed, req(Op::Claim, "d", 4, {"docs/"}), T0), ErrorCode::PathLocked);
+    EXPECT_EQ(error_of(replayed, req(Op::Claim, "d", 4, {"tests/"}), T0), ErrorCode::PathLocked);
+    run(replayed, req(Op::Claim, "d", 4, {"tests/e2e/"}), T0);  // b's lock was released
 }

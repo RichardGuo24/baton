@@ -677,6 +677,63 @@ class LeaseTest(DurableServerTest):
         self.assertEqual(state_of(c, 1)["holder"], "b")
 
 
+    # ---- path locks ----
+
+    def test_path_lock_conflict_names_the_holder(self) -> None:
+        s = self.start(lease_ms=60_000)
+        c = s.connect()
+        for title in ("route", "loader", "docs"):
+            c.call("create", title=title)
+        self.assertTrue(c.call("claim", agent="agent-c", task=2, paths=["models/loader.py"])["ok"])
+        r = c.call("claim", agent="agent-b", task=1, paths=["api/predict/", "models/"])
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["code"], "PATH_LOCKED")
+        self.assertEqual(r["held_by"]["agent"], "agent-c")
+        self.assertEqual(r["held_by"]["task"], 2)
+        self.assertIn("locked by agent-c (task 2)", r["message"])
+        # All or nothing: api/predict/ was not locked by the refused claim.
+        self.assertTrue(c.call("claim", agent="agent-d", task=3, paths=["api/"])["ok"])
+        # lock_paths on a held task: refused while someone holds an overlapping path...
+        r = c.call("lock", agent="agent-d", task=3, paths=["models/"])
+        self.assertEqual(r["code"], "PATH_LOCKED")
+        # ...and granted once they finish.
+        c.call("complete", agent="agent-c", task=2, text="done")
+        r = c.call("lock", agent="agent-d", task=3, paths=["models/"])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["paths"], ["api/", "models/"])
+
+    def test_dot_dot_paths_are_rejected(self) -> None:
+        c = self.start().connect()
+        c.call("create", title="t")
+        r = c.call("claim", agent="a", task=1, paths=["src/../secrets"])
+        self.assertEqual(r["code"], "BAD_REQUEST")
+
+    def test_locks_survive_kill_9(self) -> None:
+        s = self.start(lease_ms=60_000)
+        c = s.connect()
+        c.call("create", title="t1")
+        c.call("create", title="t2")
+        c.call("claim", agent="a", task=1, paths=["src/"])
+        c.call("lock", agent="a", task=1, paths=["docs/"])
+        self.stop(s, signal.SIGKILL)
+        c2 = self.start(lease_ms=60_000).connect()
+        for path in ("src/x.cpp", "docs/"):
+            r = c2.call("claim", agent="b", task=2, paths=[path])
+            self.assertEqual(r["code"], "PATH_LOCKED", (path, r))
+
+    def test_expired_lease_frees_its_locks(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="t1")
+        c.call("create", title="t2")
+        c.call("claim", agent="a", task=1, paths=["api/", "models/loader.py"])
+        self.assertEqual(c.call("claim", agent="b", task=2, paths=["api/x"])["code"], "PATH_LOCKED")
+        while state_of(c, 1)["state"] != "open":  # a stops heartbeating
+            time.sleep(0.01)
+        self.assertEqual(state_of(c, 1)["paths"], [])
+        self.assertTrue(c.call("claim", agent="b", task=2, paths=["api/x", "models/"])["ok"])
+
+
 if __name__ == "__main__":
     if not Path(SERVER).exists():
         sys.exit(f"server binary not found at {SERVER}; build it or set BATON_SERVER")

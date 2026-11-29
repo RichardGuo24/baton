@@ -45,12 +45,12 @@ class TaskStore {
     // Mutation that would carry it out. Must NOT change any state.
     // Examples of errors: claiming a non-open task -> TaskTaken; acting on a task you do not hold
     // -> NotHolder; lock conflict -> PathLocked with held_by details and open task suggestions.
-    // TODO(richard)
     PrepareResult prepare(const Request& req, TimeMs now) const;
 
     // Apply a Mutation. Must be deterministic: replay depends on it producing the same state.
     // Returns the response body for the client (e.g. the claimed task including all prior notes).
-    // TODO(richard)
+    // Throws std::logic_error if a Claim or Lock conflicts with existing locks: prepare() checks
+    // that, so it can only mean memory and log disagree.
     nlohmann::json apply(const Mutation& m);
 
     // Renew the lease on a task the agent holds (and so its locks): lease_expiry = now +
@@ -77,6 +77,10 @@ class TaskStore {
     PrepareResult prepare_claim(const Request& req, TimeMs now) const;
     PrepareResult prepare_complete(const Request& req, TimeMs now) const;
     PrepareResult prepare_note(const Request& req, TimeMs now) const;
+    PrepareResult prepare_lock(const Request& req, TimeMs now) const;
+    StoreError path_locked_error(const std::vector<LockConflict>& conflicts, TimeMs now) const;
+    void lock_or_throw(TaskId task, const std::vector<std::string>& paths);
+    void release_locks(Task& t);
     PrepareResult prepare_release(const Request& req, TimeMs now) const;
     std::optional<StoreError> holder_error(TaskId id, const AgentId& agent) const;
     std::string open_suggestions() const;

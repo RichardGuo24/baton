@@ -4,7 +4,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "baton/todo.h"
 
 namespace baton {
 
@@ -44,10 +43,7 @@ PrepareResult TaskStore::prepare(const Request& req, TimeMs now) const {
         case Op::Release:
             return prepare_release(req, now);
         case Op::Lock:
-            // Week 4. Say so plainly instead of crashing.
-            return StoreError{ErrorCode::BadRequest,
-                              "This server does not support 'lock' yet. Claim the task with the "
-                              "paths you need instead."};
+            return prepare_lock(req, now);
         case Op::List:
         case Op::Heartbeat:
             // Not mutations: the event loop answers these directly. Reaching here is a server bug.
@@ -98,9 +94,12 @@ PrepareResult TaskStore::prepare_claim(const Request& req, TimeMs now) const {
         id = *open_.begin();
     }
 
+    // The paths the agent says it will edit must be free (or already this task's, which they
+    // can't be: the task is open, and open tasks hold no locks).
+    if (auto c = locks_.conflicts(id, req.paths); !c.empty()) return path_locked_error(c, now);
+
     // The lease expiry is computed here from `now` and stored in the Mutation, so replay
     // reproduces it exactly instead of reading a clock.
-    // TODO(week 4): check req.paths against the lock trie and return PathLocked on conflict.
     return ClaimM{id, req.agent, req.paths, now + lease_ms_, now};
 }
 
@@ -138,6 +137,52 @@ PrepareResult TaskStore::prepare_complete(const Request& req, TimeMs now) const 
     TaskId id = *req.task;  // parse_request guarantees complete has a task
     if (auto err = holder_error(id, req.agent)) return *err;
     return CompleteM{id, req.agent, req.text, now};
+}
+
+// Lock more paths for a task you hold, e.g. when the work turns out to touch another file.
+PrepareResult TaskStore::prepare_lock(const Request& req, TimeMs now) const {
+    if (auto err = holder_error(*req.task, req.agent)) return *err;
+    if (auto c = locks_.conflicts(*req.task, req.paths); !c.empty()) {
+        return path_locked_error(c, now);
+    }
+    return LockM{*req.task, req.paths};
+}
+
+// PATH_LOCKED, worded for an agent: which path, held by whom (agent and task), for about how
+// much longer, and what else it could do. The first conflict is described in full and goes in
+// `held_by`; every conflict is listed in `conflicts`.
+StoreError TaskStore::path_locked_error(const std::vector<LockConflict>& conflicts,
+                                        TimeMs now) const {
+    json list = json::array();
+    std::string msg;
+    json held_by;
+    for (const LockConflict& c : conflicts) {
+        const Task* holder = find(c.holder);
+        // Only claimed tasks hold locks (complete, release and expire all unlock), so holder is
+        // always a claimed task. Guard anyway rather than crash on a bug.
+        std::string agent = holder ? holder->holder : "";
+        TimeMs left = holder && holder->lease_expiry > now ? holder->lease_expiry - now : 0;
+        json entry = {{"requested", c.requested}, {"held", c.held}, {"task", c.holder},
+                      {"agent", agent}, {"expires_in_ms", left}};
+        if (msg.empty()) {
+            msg = (c.requested == c.held || split_path(c.requested) == split_path(c.held))
+                      ? c.held + " is locked by "
+                      : c.requested + " overlaps " + c.held + ", which is locked by ";
+            msg += agent + " (" + task_str(c.holder) + "); its lease has about " +
+                   std::to_string((left + 999) / 1000) +
+                   " more seconds unless renewed. Wait for it, work on paths that don't overlap, "
+                   "or take another task.";
+            held_by = {{"agent", agent}, {"task", c.holder}, {"path", c.held},
+                       {"expires_in_ms", left}};
+        }
+        list.push_back(std::move(entry));
+    }
+    if (conflicts.size() > 1) {
+        msg += " (" + std::to_string(conflicts.size() - 1) + " more conflicting path" +
+               (conflicts.size() > 2 ? "s" : "") + " listed in 'conflicts'.)";
+    }
+    return StoreError{ErrorCode::PathLocked, msg + open_suggestions(),
+                      json{{"held_by", held_by}, {"conflicts", list}}};
 }
 
 PrepareResult TaskStore::prepare_note(const Request& req, TimeMs now) const {
@@ -191,6 +236,11 @@ json TaskStore::apply(const Mutation& m) {
                 return json{{"task", task_to_json(tasks_.at(c.id), c.ts)}};
             },
             [this](const ClaimM& c) -> json {
+                // Lock first, before touching anything else, so a failure leaves no partial
+                // change. prepare() already checked these paths; a conflict here means memory and
+                // log disagree (a bug), so stop rather than let two tasks share a path. The live
+                // server never logs a record whose apply() threw (apply comes before append).
+                lock_or_throw(c.task, c.paths);
                 Task& t = tasks_.at(c.task);
                 t.state = TaskState::Claimed;
                 t.holder = c.agent;
@@ -199,7 +249,7 @@ json TaskStore::apply(const Mutation& m) {
                 // left over from an earlier claim of the same task as stale.
                 t.lease_gen += 1;
                 t.attempts += 1;
-                t.paths = c.paths;  // TODO(week 4): lock these in the trie
+                t.paths = c.paths;
                 open_.erase(c.task);
                 // The expiry comes from the Mutation (decided in prepare), not from a clock, so
                 // replay pushes exactly the same entry. rearm_leases replaces these after replay.
@@ -213,11 +263,22 @@ json TaskStore::apply(const Mutation& m) {
                 t.holder.clear();
                 t.lease_expiry = 0;
                 t.summary = c.summary;
-                t.paths.clear();  // TODO(week 4): unlock these in the trie
+                release_locks(t);
                 // Not re-added to open_: done is final.
                 return json{{"task", task_to_json(t, c.ts)}};
             },
-            [](const LockM&) -> json { todo("apply(LockM), week 4"); },
+            [this](const LockM& l) -> json {
+                lock_or_throw(l.task, l.paths);
+                Task& t = tasks_.at(l.task);
+                for (const std::string& p : l.paths) {
+                    if (std::find(t.paths.begin(), t.paths.end(), p) == t.paths.end()) {
+                        t.paths.push_back(p);
+                    }
+                }
+                // No timestamp in LockM, so no lease_expires_in_ms here; the agent already
+                // knows its lease from the claim and heartbeats.
+                return json{{"task_id", l.task}, {"paths", t.paths}};
+            },
             [this](const NoteM& n) -> json {
                 // Notes are append-only and belong to the task, not the attempt: they survive
                 // expiry, release and re-claim, so whoever claims next reads the whole history.
@@ -233,7 +294,7 @@ json TaskStore::apply(const Mutation& m) {
                 t.state = TaskState::Open;
                 t.holder.clear();
                 t.lease_expiry = 0;
-                t.paths.clear();  // TODO(week 4): unlock these in the trie
+                release_locks(t);
                 open_.insert(r.task);
                 // Its heap entry stays, and is skipped as stale when it comes due: the task is no
                 // longer Claimed, and if it is claimed again first, lease_gen will have moved on.
@@ -247,13 +308,26 @@ json TaskStore::apply(const Mutation& m) {
                 t.state = TaskState::Open;
                 t.holder.clear();
                 t.lease_expiry = 0;
-                t.paths.clear();  // TODO(week 4): unlock these in the trie
+                release_locks(t);  // a dead agent's locks go back with its task
                 // Notes stay: the next claimer gets them. That's the point of notes.
                 open_.insert(e.task);
                 return json{{"task", task_to_json(t, e.ts)}};
             },
         },
         m);
+}
+
+void TaskStore::lock_or_throw(TaskId task, const std::vector<std::string>& paths) {
+    if (!locks_.try_lock(task, paths).empty()) {
+        throw std::logic_error("lock conflict in apply() for " + task_str(task) +
+                               ": prepare() should have refused this. The log and memory disagree.");
+    }
+}
+
+// Locks belong to the task, so they are all released together when the task stops being held.
+void TaskStore::release_locks(Task& t) {
+    locks_.unlock(t.id, t.paths);
+    t.paths.clear();
 }
 
 std::variant<TimeMs, StoreError> TaskStore::heartbeat(const AgentId& agent, TaskId task, TimeMs now) {
