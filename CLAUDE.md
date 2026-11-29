@@ -61,6 +61,10 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+The server is Linux-only (epoll). On Richard's Mac, build and test in the dev container instead:
+`scripts/dev.sh test` runs the same steps as CI (see README, "Developing on macOS"). Docker
+Desktop must be running.
+
 Spec tests for unbuilt parts are prefixed `DISABLED_`. Remove the prefix when the part is
 implemented. CI must stay green: never leave an enabled test failing on `main`.
 

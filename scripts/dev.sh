@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Build, test and run Baton inside a Linux container (see deploy/dev.Dockerfile).
+#
+#   scripts/dev.sh build            configure + build (Debug, ASan + UBSan, like CI)
+#   scripts/dev.sh test             build, then unit tests, end-to-end tests and the smoke test
+#   scripts/dev.sh server [ARGS]    run baton-server on port 7000, reachable from the Mac
+#   scripts/dev.sh shell            interactive shell in the container
+#   scripts/dev.sh clean            delete the build volume (next build starts from scratch)
+#
+# Layout inside the container:
+#   /baton   the repo, bind-mounted from the Mac (edits show up immediately)
+#   /build   the build directory, in a named Docker volume
+#
+# Why the build directory is a volume and not ./build in the repo: the Mac has its own ./build
+# (library + unit tests only), and mixing Linux and macOS object files in one directory breaks both.
+# A volume also lives on the Linux VM's own disk, which is much faster than the shared folder and
+# cannot leave a half-written binary behind if the share hiccups (that happened with Multipass).
+
+set -euo pipefail
+
+IMAGE=baton-dev
+VOLUME=baton-build
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if ! docker info >/dev/null 2>&1; then
+    echo "Docker is not running. Start Docker Desktop (open -a Docker) and try again." >&2
+    exit 1
+fi
+
+# Build the image only if it is missing. After editing deploy/dev.Dockerfile, run
+# `docker rmi baton-dev` (or `scripts/dev.sh clean`) to force a rebuild.
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    docker build -t "$IMAGE" -f "$REPO/deploy/dev.Dockerfile" "$REPO/deploy"
+fi
+
+# Run a command in a fresh container. --rm: nothing to clean up afterwards. -t only when we have a
+# terminal, so the script also works when its output is piped.
+run() {
+    local tty=()
+    [[ -t 0 && -t 1 ]] && tty=(-it)
+    # The ${a[@]+"${a[@]}"} form expands an empty array to nothing; plain "${a[@]}" is an
+    # "unbound variable" error under set -u in bash 3.2, which is what macOS ships.
+    docker run --rm ${tty[@]+"${tty[@]}"} \
+        -v "$REPO:/baton" -v "$VOLUME:/build" \
+        -w /baton ${DOCKER_ARGS[@]+"${DOCKER_ARGS[@]}"} "$IMAGE" "$@"
+}
+DOCKER_ARGS=()
+
+BUILD='cmake -S /baton -B /build -DCMAKE_BUILD_TYPE=Debug -DBATON_SANITIZE=ON >/dev/null \
+    && cmake --build /build -j"$(nproc)"'
+
+# Same steps as .github/workflows/ci.yml, in the same order.
+TEST="$BUILD"' \
+    && ctest --test-dir /build --output-on-failure \
+    && BATON_SERVER=/build/server/baton-server python3 scripts/test_server.py -v \
+    && { /build/server/baton-server --host 127.0.0.1 --port 7000 --no-wal & pid=$!; \
+         sleep 1; python3 scripts/smoke.py; status=$?; kill -TERM $pid; wait $pid; exit $status; }'
+
+cmd="${1:-test}"
+shift || true
+case "$cmd" in
+    build) run bash -c "$BUILD" ;;
+    test) run bash -c "$TEST" ;;
+    server)
+        # Listen on 0.0.0.0 inside the container and publish port 7000, so the shim or
+        # scripts/smoke.py on the Mac can connect to 127.0.0.1:7000. Defaults to --no-wal until
+        # the WAL exists; pass your own flags to override.
+        DOCKER_ARGS=(-p 7000:7000)
+        [[ $# -eq 0 ]] && set -- --no-wal
+        run bash -c "$BUILD && exec /build/server/baton-server --host 0.0.0.0 --port 7000 $*"
+        ;;
+    shell) run bash ;;
+    clean)
+        docker volume rm -f "$VOLUME" >/dev/null
+        docker rmi -f "$IMAGE" >/dev/null 2>&1 || true
+        echo "Removed the build volume and the dev image."
+        ;;
+    *)
+        echo "usage: scripts/dev.sh [build|test|server [ARGS]|shell|clean]" >&2
+        exit 2
+        ;;
+esac

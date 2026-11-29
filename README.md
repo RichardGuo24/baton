@@ -69,18 +69,28 @@ Apple clang, AddressSanitizer binaries hang at startup inside `malloc` initializ
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBATON_SANITIZE=OFF
 ```
 
-To build and run the server, use a Linux VM such as [Multipass](https://multipass.run) that mounts
-the repo. Keep the Linux build directory on the VM's own disk, not in the mounted folder: it is much
-faster, and a mount that drops mid-link can leave a truncated binary that `make` thinks is fresh.
+To build and run the server, use the Linux dev container (Ubuntu 24.04, same as CI). It needs
+Docker Desktop running. Docker Desktop runs a real Linux kernel in a VM it manages itself, so
+`epoll`, `fsync` and `kill -9` behave exactly as on Linux.
 
 ```bash
-multipass exec primary --working-directory /home/ubuntu -- bash -c "cd /path/in/vm/to/baton && \
-  cmake -S . -B ~/baton-build -DCMAKE_BUILD_TYPE=Debug -DBATON_SANITIZE=ON && \
-  cmake --build ~/baton-build -j && ctest --test-dir ~/baton-build --output-on-failure"
+scripts/dev.sh test             # build with ASan + UBSan, then unit, end-to-end and smoke tests
+scripts/dev.sh build            # just build
+scripts/dev.sh server           # run baton-server on 127.0.0.1:7000, reachable from the Mac
+scripts/dev.sh shell            # shell in the container (repo at /baton, build at /build)
+scripts/dev.sh clean            # drop the build volume and the image
 ```
 
-If the repo lives under `~/Desktop` or `~/Documents`, give `multipassd` Full Disk Access
-(System Settings → Privacy & Security) or the VM sees those folders as empty.
+The repo is bind-mounted, so edits on the Mac show up immediately. The Linux build lives in a Docker
+volume, not in `./build`: Mac and Linux object files can't share a directory, and the volume is
+faster than the shared folder.
+
+Two limits matter only for week 5's benchmarks. `fsync` goes through Docker's virtual disk, so its
+latency differs from bare metal. `perf` is awkward under Docker Desktop's kernel. Report numbers with
+the setup named, and profile on a real Linux host if needed.
+
+(Week 1 used a Multipass VM. It kept breaking, with duplicate QEMU processes and dropped mounts, so
+it was replaced by the container. See `docs/walkthrough-week1.md`.)
 
 ## Use it from an agent
 
