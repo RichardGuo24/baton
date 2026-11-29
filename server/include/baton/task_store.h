@@ -53,19 +53,19 @@ class TaskStore {
     // TODO(richard)
     nlohmann::json apply(const Mutation& m);
 
-    // Renew the lease on a task the agent holds (and so its locks). Not logged.
-    // TODO(richard): set lease_expiry = now + lease_ms() and push onto the heap.
+    // Renew the lease on a task the agent holds (and so its locks): lease_expiry = now +
+    // lease_ms(), and a new heap entry. Not logged. NotHolder / NotFound otherwise.
     std::variant<TimeMs, StoreError> heartbeat(const AgentId& agent, TaskId task, TimeMs now);
 
     // Read-only view for the `list` op.
     nlohmann::json list(std::optional<TaskState> filter, TimeMs now) const;
 
     // Pop due heap entries and return an ExpireM for each one that is still current (not stale).
-    // The caller logs them, syncs, then applies them. TODO(richard)
+    // The popped entries are gone, so the caller MUST apply and log every ExpireM returned (the
+    // event loop does both in the same iteration, before its fsync).
     std::vector<ExpireM> collect_expired(TimeMs now);
 
     // After replay: give every Claimed task a fresh lease of now + lease_ms() and rebuild the heap.
-    // TODO(richard)
     void rearm_leases(TimeMs now);
 
     std::optional<TimeMs> next_expiry() const { return leases_.next_expiry(); }
@@ -76,6 +76,7 @@ class TaskStore {
     PrepareResult prepare_create(const Request& req, TimeMs now) const;
     PrepareResult prepare_claim(const Request& req, TimeMs now) const;
     PrepareResult prepare_complete(const Request& req, TimeMs now) const;
+    std::optional<StoreError> holder_error(TaskId id, const AgentId& agent) const;
     std::string open_suggestions() const;
 
     TimeMs lease_ms_;

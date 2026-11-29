@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include "baton/mutation.h"
 #include "baton/task_store.h"
 
 using namespace baton;
@@ -94,7 +95,7 @@ TEST(TaskStore, DISABLED_CompleteReleasesLocks) {
     run(s, req(Op::Claim, "b", 2, {"src/parser/"}), T0);  // would fail if src/ were still held
 }
 
-TEST(TaskStore, DISABLED_LeaseExpiresWithoutHeartbeat) {
+TEST(TaskStore, LeaseExpiresWithoutHeartbeat) {
     TaskStore s;
     run(s, req(Op::Create), T0);
     run(s, req(Op::Claim, "a", 1, {"api/"}), T0);
@@ -106,7 +107,7 @@ TEST(TaskStore, DISABLED_LeaseExpiresWithoutHeartbeat) {
     EXPECT_TRUE(s.find(1)->paths.empty());
 }
 
-TEST(TaskStore, DISABLED_HeartbeatExtendsLeaseAndOldEntryIsStale) {
+TEST(TaskStore, HeartbeatExtendsLeaseAndOldEntryIsStale) {
     TaskStore s;
     run(s, req(Op::Create), T0);
     run(s, req(Op::Claim, "a", 1), T0);
@@ -270,4 +271,103 @@ TEST(TaskStore, LeaseLengthIsConfigurable) {
     run(s, req(Op::Create), T0);
     json r = run(s, req(Op::Claim, "a", 1), T0);
     EXPECT_EQ(r["lease_expiry"], T0 + 500);
+}
+
+// ---- Week 3: leases ----
+
+constexpr TimeMs L = kDefaultLeaseMs;
+
+TEST(TaskStore, ExpiredTaskCanBeClaimedAgain) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);
+    for (const auto& e : s.collect_expired(T0 + L)) s.apply(Mutation{e});
+    run(s, req(Op::Claim, "b", 1), T0 + L);
+    EXPECT_EQ(s.find(1)->holder, "b");
+    EXPECT_EQ(s.find(1)->attempts, 2u);
+    EXPECT_EQ(s.find(1)->lease_gen, 2u);
+}
+
+TEST(TaskStore, HeartbeatFromNonHolderIsRefused) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);
+    auto hb = s.heartbeat("b", 1, T0 + 1);
+    ASSERT_TRUE(std::holds_alternative<StoreError>(hb));
+    EXPECT_EQ(std::get<StoreError>(hb).code, ErrorCode::NotHolder);
+    auto missing = s.heartbeat("a", 99, T0 + 1);
+    ASSERT_TRUE(std::holds_alternative<StoreError>(missing));
+    EXPECT_EQ(std::get<StoreError>(missing).code, ErrorCode::NotFound);
+    EXPECT_EQ(s.find(1)->lease_expiry, T0 + L);  // unchanged
+}
+
+// The agent that lost its lease must hear that it lost it, not just "no".
+TEST(TaskStore, HeartbeatAfterExpiryTellsTheAgentWhatHappened) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);
+    for (const auto& e : s.collect_expired(T0 + L)) s.apply(Mutation{e});
+    run(s, req(Op::Claim, "b", 1), T0 + L);
+    auto hb = s.heartbeat("a", 1, T0 + L + 1);
+    ASSERT_TRUE(std::holds_alternative<StoreError>(hb));
+    const StoreError& err = std::get<StoreError>(hb);
+    EXPECT_EQ(err.code, ErrorCode::NotHolder);
+    EXPECT_NE(err.message.find("held by b"), std::string::npos) << err.message;
+    EXPECT_EQ(err.extra["held_by"]["agent"], "b");
+}
+
+// Two heartbeats in the same millisecond push two identical, equally valid heap entries.
+TEST(TaskStore, DuplicateHeapEntriesExpireTheTaskOnce) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);
+    ASSERT_TRUE(std::holds_alternative<TimeMs>(s.heartbeat("a", 1, T0)));  // same expiry as claim
+    EXPECT_EQ(s.collect_expired(T0 + L).size(), 1u);
+}
+
+TEST(TaskStore, CompletedTaskDoesNotExpire) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);
+    run(s, req(Op::Complete, "a", 1), T0 + 1);
+    EXPECT_TRUE(s.collect_expired(T0 + L).empty());
+    EXPECT_EQ(s.find(1)->state, TaskState::Done);
+}
+
+TEST(TaskStore, NextExpiryTracksTheEarliestLease) {
+    TaskStore s;
+    EXPECT_FALSE(s.next_expiry().has_value());
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0 + 10);
+    run(s, req(Op::Claim, "b", 2), T0);
+    EXPECT_EQ(s.next_expiry(), std::optional<TimeMs>(T0 + L));
+}
+
+// After a restart, held tasks get a full lease from restart time, not the stale one they were
+// claimed with (heartbeats aren't logged, so the replayed expiry may be long past).
+TEST(TaskStore, RearmGivesEveryHeldTaskAFreshLease) {
+    TaskStore live;
+    std::vector<Mutation> log;
+    auto step = [&](const Request& r, TimeMs now) {
+        PrepareResult p = live.prepare(r, now);
+        ASSERT_TRUE(std::holds_alternative<Mutation>(p));
+        log.push_back(std::get<Mutation>(p));
+        live.apply(log.back());
+    };
+    step(req(Op::Create), T0);
+    step(req(Op::Create), T0);
+    step(req(Op::Claim, "a", 1), T0);
+    step(req(Op::Claim, "b", 2), T0);
+    step(req(Op::Complete, "b", 2), T0);
+
+    TaskStore replayed;
+    for (const auto& m : log) replayed.apply(from_record(to_record(m)));
+    const TimeMs restart = T0 + 5 * L;  // server was down well past the old expiry
+    replayed.rearm_leases(restart);
+
+    EXPECT_EQ(replayed.find(1)->lease_expiry, restart + L);
+    EXPECT_EQ(replayed.next_expiry(), std::optional<TimeMs>(restart + L));
+    EXPECT_TRUE(replayed.collect_expired(restart + L - 1).empty());
+    EXPECT_EQ(replayed.collect_expired(restart + L).size(), 1u);
 }

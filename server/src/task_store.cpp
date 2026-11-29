@@ -102,22 +102,39 @@ PrepareResult TaskStore::prepare_claim(const Request& req, TimeMs now) const {
     return ClaimM{id, req.agent, req.paths, now + lease_ms_, now};
 }
 
-PrepareResult TaskStore::prepare_complete(const Request& req, TimeMs now) const {
-    TaskId id = *req.task;  // parse_request guarantees complete has a task
+// Every write to a claimed task (heartbeat, note, complete, release) must come from its current
+// holder. This is what stops an agent whose lease expired, and whose task someone else has since
+// claimed, from renewing, annotating, finishing or giving away the other agent's work.
+// Returns nullopt if `agent` holds `id`, otherwise the error to send back.
+std::optional<StoreError> TaskStore::holder_error(TaskId id, const AgentId& agent) const {
     const Task* t = find(id);
     if (!t) {
         return StoreError{ErrorCode::NotFound,
                           task_str(id) + " does not exist. Call list_tasks to see valid ids."};
     }
-    // Only the current holder may complete. This is what stops an agent whose lease expired (and
-    // whose task someone else has since claimed) from marking the other agent's work as done.
-    if (t->state != TaskState::Claimed || t->holder != req.agent) {
-        std::string why;
-        if (t->state == TaskState::Done) why = " It is already done.";
-        else if (t->state == TaskState::Open) why = " It is open; claim it first.";
-        else why = " It is held by " + t->holder + ", possibly because your lease expired.";
-        return StoreError{ErrorCode::NotHolder, "You do not hold " + task_str(id) + "." + why};
+    if (t->state == TaskState::Claimed && t->holder == agent) return std::nullopt;
+
+    std::string why;
+    if (t->state == TaskState::Done) {
+        why = " It is already done.";
+    } else if (t->state == TaskState::Open) {
+        // The usual way to get here: your lease ran out (no heartbeat for one lease period) and
+        // the task went back to the pool. Your notes are still on it.
+        why = " It is open, probably because your lease expired. Claim it again to keep working.";
+    } else {
+        why = " It is held by " + t->holder +
+              ", probably because your lease expired and they claimed it. Stop working on it and "
+              "pick another task.";
     }
+    return StoreError{ErrorCode::NotHolder, "You do not hold " + task_str(id) + "." + why,
+                      t->state == TaskState::Claimed
+                          ? json{{"held_by", {{"agent", t->holder}, {"task", id}}}}
+                          : json::object()};
+}
+
+PrepareResult TaskStore::prepare_complete(const Request& req, TimeMs now) const {
+    TaskId id = *req.task;  // parse_request guarantees complete has a task
+    if (auto err = holder_error(id, req.agent)) return *err;
     return CompleteM{id, req.agent, req.text, now};
 }
 
@@ -169,7 +186,9 @@ json TaskStore::apply(const Mutation& m) {
                 t.attempts += 1;
                 t.paths = c.paths;  // TODO(week 4): lock these in the trie
                 open_.erase(c.task);
-                // TODO(week 3): leases_.push(c.expiry, c.task, t.lease_gen);
+                // The expiry comes from the Mutation (decided in prepare), not from a clock, so
+                // replay pushes exactly the same entry. rearm_leases replaces these after replay.
+                leases_.push(c.expiry, c.task, t.lease_gen);
                 // c.ts stands in for "now" so the response is the same on every replay.
                 return json{{"task", task_to_json(t, c.ts)}, {"lease_expiry", c.expiry}};
             },
@@ -186,19 +205,37 @@ json TaskStore::apply(const Mutation& m) {
             [](const LockM&) -> json { todo("apply(LockM), week 4"); },
             [](const NoteM&) -> json { todo("apply(NoteM), week 3"); },
             [](const ReleaseM&) -> json { todo("apply(ReleaseM), week 3"); },
-            [](const ExpireM&) -> json { todo("apply(ExpireM), week 3"); },
+            [this](const ExpireM& e) -> json {
+                // collect_expired already checked this lease is current (right generation, not
+                // renewed, still claimed), and logged that decision as this record. Replay just
+                // repeats it: no clock, no heap lookup.
+                Task& t = tasks_.at(e.task);
+                t.state = TaskState::Open;
+                t.holder.clear();
+                t.lease_expiry = 0;
+                t.paths.clear();  // TODO(week 4): unlock these in the trie
+                // Notes stay: the next claimer gets them. That's the point of notes.
+                open_.insert(e.task);
+                return json{{"task", task_to_json(t, e.ts)}};
+            },
         },
         m);
 }
 
 std::variant<TimeMs, StoreError> TaskStore::heartbeat(const AgentId& agent, TaskId task, TimeMs now) {
-    (void)agent;
-    (void)task;
-    (void)now;
-    // Week 3. Until then leases never expire, so a heartbeat has nothing to renew; answer with a
-    // normal error instead of throwing, because the shim sends these automatically.
-    return StoreError{ErrorCode::BadRequest,
-                      "This server does not support heartbeats yet; leases do not expire."};
+    if (auto err = holder_error(task, agent)) return *err;
+
+    // Heartbeats are not logged (see docs/design.md, "Heartbeats are not logged"): the shim sends
+    // one every 20 s per task, and logging them would roughly triple log writes for state that
+    // rearm_leases rebuilds anyway after a restart. So this changes memory directly, outside
+    // apply(). That is the one exception to "every state change is a logged Mutation", and it's
+    // safe because lease_expiry is exactly the field that replay throws away and re-arms.
+    Task& t = tasks_.at(task);
+    t.lease_expiry = now + lease_ms_;
+    // Push a new heap entry rather than updating the old one; the old one is now stale because
+    // its expiry no longer matches t.lease_expiry (lazy deletion, see lease_heap.cpp).
+    leases_.push(t.lease_expiry, task, t.lease_gen);
+    return t.lease_expiry;
 }
 
 json TaskStore::list(std::optional<TaskState> filter, TimeMs now) const {
@@ -215,8 +252,26 @@ json TaskStore::list(std::optional<TaskState> filter, TimeMs now) const {
 }
 
 std::vector<ExpireM> TaskStore::collect_expired(TimeMs now) {
-    (void)now;
-    todo("TaskStore::collect_expired");
+    std::vector<ExpireM> out;
+    std::set<TaskId> seen;
+    for (const LeaseEntry& e : leases_.pop_due(now)) {
+        const Task* t = find(e.task);
+        // An entry is current only if all three still hold. Otherwise it is stale and skipped:
+        //   - still Claimed:      completed or released tasks have nothing to expire;
+        //   - same generation:    the task was expired or released and claimed again since this
+        //                         entry was pushed (a new claim bumps lease_gen);
+        //   - same expiry:        a heartbeat has since renewed the lease (and pushed a newer
+        //                         entry, still in the heap).
+        if (!t || t->state != TaskState::Claimed || t->lease_gen != e.gen ||
+            t->lease_expiry != e.expiry) {
+            continue;
+        }
+        // Two heartbeats in the same millisecond push two identical entries, and both pass the
+        // checks above. Expire each task at most once per call.
+        if (!seen.insert(e.task).second) continue;
+        out.push_back(ExpireM{e.task, e.gen, now});
+    }
+    return out;
 }
 
 void TaskStore::rearm_leases(TimeMs now) {
@@ -224,12 +279,13 @@ void TaskStore::rearm_leases(TimeMs now) {
     // recorded, possibly long past. Give every held task a fresh full lease from restart time: a
     // live agent keeps it with its next heartbeat, a dead one loses it one lease later.
     //
-    // Week 2 only needs the expiry field set, so that main can call this after replay. Leases do
-    // not expire until week 3, which also pushes each one onto the heap here.
+    // The heap entries pushed during replay carry the old expiries (and include entries for tasks
+    // since completed), so throw them all away and push exactly one entry per held task.
+    leases_.clear();
     for (auto& [id, t] : tasks_) {
         if (t.state != TaskState::Claimed) continue;
         t.lease_expiry = now + lease_ms_;
-        // TODO(week 3): t.lease_gen += 1; leases_.push(t.lease_expiry, id, t.lease_gen);
+        leases_.push(t.lease_expiry, id, t.lease_gen);
     }
 }
 
