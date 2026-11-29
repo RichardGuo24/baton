@@ -5,6 +5,7 @@
 #   scripts/dev.sh test             build, then unit, end-to-end, smoke and a short crash test
 #   scripts/dev.sh crash [ARGS]     build, then the kill -9 crash test (default 100 kills)
 #   scripts/dev.sh bench [ARGS]     Release build (no sanitizers), then scripts/bench.py
+#   scripts/dev.sh perf [--wal]     Release build, then a perf CPU profile (scripts/profile.sh)
 #   scripts/dev.sh server [ARGS]    run baton-server on port 7000, reachable from the Mac
 #   scripts/dev.sh shell            interactive shell in the container
 #   scripts/dev.sh clean            delete the build volume (next build starts from scratch)
@@ -74,6 +75,12 @@ case "$cmd" in
             && cmake --build /build-release -j\"\$(nproc)\" \
             && BATON_SERVER=/build-release/server/baton-server python3 scripts/bench.py $*"
         ;;
+    perf)
+        DOCKER_ARGS=(--privileged)  # perf_event_open needs it in Docker Desktop
+        run bash -c "cmake -S /baton -B /build-release -DCMAKE_BUILD_TYPE=Release \
+            -DBATON_SANITIZE=OFF -DBATON_BUILD_TESTS=OFF >/dev/null \
+            && cmake --build /build-release -j\"\$(nproc)\" >/dev/null && scripts/profile.sh $*"
+        ;;
     crash) run bash -c "$BUILD && BATON_SERVER=/build/server/baton-server python3 scripts/crash_test.py $*" ;;
     server)
         # Listen on 0.0.0.0 inside the container and publish port 7000, so the shim or
@@ -90,7 +97,7 @@ case "$cmd" in
         echo "Removed the build volume and the dev image."
         ;;
     *)
-        echo "usage: scripts/dev.sh [build|test|crash [ARGS]|bench [ARGS]|server [ARGS]|shell|clean]" >&2
+        echo "usage: scripts/dev.sh [build|test|crash [ARGS]|bench [ARGS]|perf [--wal]|server [ARGS]|shell|clean]" >&2
         exit 2
         ;;
 esac

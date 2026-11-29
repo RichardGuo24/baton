@@ -6,7 +6,7 @@ Agents connect over [MCP](https://modelcontextprotocol.io). They claim tasks, **
 
 The server is written from scratch in C++20: a single-threaded `epoll` event loop, a write-ahead log with replay-based crash recovery, a lease heap, and a path trie for hierarchical file locks.
 
-> **Status:** early development. The protocol, MCP shim, epoll event loop, create/claim/complete, the write-ahead log with group commit and crash recovery, leases with expiry, handoff notes and hierarchical path locks work; benchmarks are next. See [Roadmap](#roadmap).
+> **Status:** early development. The protocol, MCP shim, epoll event loop, create/claim/complete, the write-ahead log with group commit and crash recovery, leases with expiry, handoff notes and hierarchical path locks work, with measured benchmarks; Kubernetes deployment is next. See [Roadmap](#roadmap).
 
 ## How it works
 
@@ -36,7 +36,7 @@ server/include/baton/   headers: types, protocol, mutation, task_store, path_tri
 server/src/             implementations + main.cpp
 tests/                  GoogleTest unit tests (spec tests for unbuilt parts are DISABLED_)
 shim/                   Python MCP shim (pip install -e shim)
-scripts/                smoke test, end-to-end tests, kill -9 crash test, dev container; later: load generator
+scripts/                smoke, end-to-end and kill -9 crash tests, load generator, benchmarks, profiler, dev container
 deploy/                 later: Docker, kind, GKE + Terraform
 docs/                   design doc
 ```
@@ -77,6 +77,8 @@ Docker Desktop running. Docker Desktop runs a real Linux kernel in a VM it manag
 ```bash
 scripts/dev.sh test             # build with ASan + UBSan, then unit, end-to-end, smoke, short crash test
 scripts/dev.sh crash --kills 150   # kill -9 crash test: load, kill, restart, check invariants
+scripts/dev.sh bench            # Release build + benchmarks (docs/benchmarks.md)
+scripts/dev.sh perf             # Release build + perf CPU profile
 scripts/dev.sh build            # just build
 scripts/dev.sh server           # run baton-server on 127.0.0.1:7000, reachable from the Mac
 scripts/dev.sh shell            # shell in the container (repo at /baton, build at /build)
@@ -122,9 +124,25 @@ Tools the agent gets: `create_task`, `list_tasks`, `claim_task`, `lock_paths`, `
 - [x] Week 2: write-ahead log, replay, `kill -9` crash test
 - [x] Week 3: leases with expiry, handoff notes
 - [x] Week 4: hierarchical path locks
-- [ ] Week 5: load generator, benchmarks, `perf`, dogfood with real agents
+- [x] Week 5: load generator, benchmarks, `perf` (dogfooding with real agents not done yet)
 - [ ] Week 6: Kubernetes chaos test (kind, then GKE via Terraform)
 
 ## Benchmarks
 
-Coming in week 5: claims/sec, p50/p99 latency, group commit on vs off, recovery time, lease reclaim time.
+Measured on a MacBook Pro (M3 Pro, 18 GB) inside Docker Desktop's Linux VM, Release build, Python
+load generator on the same VM over loopback. `fsync` goes through Docker's virtual disk, so these
+are not bare-metal disk numbers. Full method, tables and profile: [docs/benchmarks.md](docs/benchmarks.md).
+
+| Measurement | Result |
+| --- | --- |
+| Claims/s, durable, group commit, 128 connections | 19,648 (p50 1.75 ms, p99 5.67 ms) |
+| Claims/s, durable, `fsync` per write, 128 connections | 742 (p50 58.6 ms) |
+| Claims/s, durable, 1 connection | 697 (p50 369 µs) |
+| Claims/s, in memory (`--no-wal`), 128 connections | 58,405 (server at 95% of one core) |
+| Records per `fsync` at 128 connections | 64 |
+| Recovery: 10k / 100k / 1M records | 0.026 s / 0.25 s / 2.63 s |
+| Lease expiry lateness (500 ms lease, 20 trials) | 1 to 11 ms, median 10 ms |
+
+Each claim in the load is paired with a create and a complete, so the server handles three writes
+per claim. Durable mode is disk-bound (server CPU at most 41%); `perf` shows Baton's own code is
+under 4% of CPU even when it isn't.

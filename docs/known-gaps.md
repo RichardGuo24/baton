@@ -145,6 +145,41 @@ The checker compares the test's own clock (for `lock` ack times) with server tim
 valid only while both run on one machine, as they do now. It can also miss violations, like
 invariant 1.
 
+## Benchmarks and performance (week 5)
+
+### The event loop sits idle during `fsync`
+Durable mode is disk-bound: the single thread blocks in `fsync` (about 0.5 to 0.7 ms in the dev
+VM) and reads nothing meanwhile. Server CPU never goes above 41%.
+
+- **Fix:** pipeline the commit. A second thread (or `io_uring`) `fsync`s batch N while the loop
+  reads and applies batch N+1, and batch N's replies are released when its `fsync` completes. Reply
+  ordering per connection still holds, because batches are released in order.
+
+### Numbers come from a VM on a laptop
+Every result in `docs/benchmarks.md` was measured in Docker Desktop's VM on a MacBook, with a
+virtual disk. `fsync` latency, and so every durable number, would be different on a real Linux
+server with an NVMe SSD.
+
+- **Fix:** rerun `scripts/dev.sh bench` on bare-metal Linux and report both.
+
+### The load generator is Python
+It's enough to saturate the durable server, but in memory-only mode, at one connection, most of the
+measured 48 µs is client overhead. Throughput there plateaued with the server at 95% CPU, so the
+plateau is real, but per-request latency at low load isn't the server's alone.
+
+### Not benchmarked
+- Contention: many agents racing for the same tasks or overlapping paths.
+- Reclaim with the real 60 s lease (only lateness was measured, with a 500 ms lease).
+- Recovery beyond 1M records, or with large notes.
+
+### Not dogfooded with real agents
+The MCP shim has an import check in CI, but no real coding agents have run against the server yet.
+
+### The server's "exit on failed `fsync`" path is tested only at the `WalWriter` level
+`SyncFailureThrows` covers `sync()` throwing on a full disk. Nothing tests, end to end, that the
+server then exits without sending the held replies. That would need a filesystem that can be made
+to fail on demand (a small tmpfs that fills up, or a FUSE layer).
+
 ## Protocol and leases (from docs/design.md)
 
 ### Retries can repeat non-idempotent writes
