@@ -14,6 +14,11 @@
 
 namespace baton {
 
+// Limits on one path in a claim or lock request (see parse_request for why).
+inline constexpr size_t kMaxPathBytes = 4096;
+inline constexpr size_t kMaxPathSegments = 64;
+
+
 enum class Op { Create, List, Claim, Heartbeat, Lock, Note, Complete, Release };
 
 const char* to_string(Op op);  // the wire name, e.g. "claim"

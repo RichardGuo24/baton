@@ -74,3 +74,16 @@ TEST(Protocol, PathsWithDotDotAreRejected) {
     // A name that merely contains dots is fine.
     EXPECT_NO_THROW(parse_request(R"({"op":"claim","agent":"a","paths":["a..b/.hidden"]})"));
 }
+
+TEST(Protocol, OverlongOrTooDeepPathsAreRejected) {
+    std::string deep;
+    for (size_t i = 0; i <= kMaxPathSegments; ++i) deep += "a/";
+    EXPECT_THROW(parse_request(R"({"op":"claim","agent":"a","paths":[")" + deep + R"("]})"),
+                 ProtocolError);
+    std::string ok_depth;
+    for (size_t i = 0; i < kMaxPathSegments; ++i) ok_depth += "a/";
+    EXPECT_NO_THROW(parse_request(R"({"op":"claim","agent":"a","paths":[")" + ok_depth + R"("]})"));
+    std::string longname(kMaxPathBytes + 1, 'x');
+    EXPECT_THROW(parse_request(R"({"op":"claim","agent":"a","paths":[")" + longname + R"("]})"),
+                 ProtocolError);
+}
