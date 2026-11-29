@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <cstring>  // strerror
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 
@@ -123,11 +124,8 @@ void Server::run() {
     epoll_event events[kMaxEvents];
     running_ = true;
     while (running_) {
-        // Step 1. Wait for something to happen.
-        // TODO(week 3): timeout = time until store_.next_expiry(), so the loop wakes up to expire
-        // leases even when no client sends anything. Until then leases never expire: wait forever.
-        int timeout_ms = -1;
-        int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, timeout_ms);
+        // Step 1. Wait for something to happen: a client, a signal, or the next lease expiry.
+        int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, epoll_timeout_ms());
         if (n < 0) {
             if (errno == EINTR) continue;  // interrupted by a signal (e.g. a debugger); just retry
             fail("epoll_wait");
@@ -162,7 +160,9 @@ void Server::run() {
             if ((ev & (EPOLLOUT | EPOLLHUP | EPOLLERR)) && !c.closing) flush(c);
         }
 
-        // Step 4. TODO(week 3): collect_expired(now), apply + append each ExpireM.
+        // Step 4. Expire leases that ran out, AFTER this iteration's requests. So a heartbeat
+        // arriving in the same iteration as its lease's expiry wins, and the agent keeps the task.
+        expire_leases();
 
         // Steps 5-7. One fsync for everything appended above, then release the held replies.
         commit_and_release_replies();
@@ -317,6 +317,46 @@ void Server::handle_line(Connection& c, std::string_view line) {
     }
     // Held, not written: nothing leaves the server until the commit point.
     held_.push_back({c.fd, std::move(reply)});
+}
+
+// How long epoll_wait may sleep: until the earliest lease expiry, or forever if nothing is held.
+//
+// This is what makes the loop a timer. With no clients sending anything, it still wakes up when a
+// lease runs out, so a dead agent's task is reclaimed on time, not whenever the next request
+// happens to arrive.
+//
+// The earliest heap entry may be stale (renewed or completed since). Then we wake up early, find
+// nothing to expire, and compute a new timeout: harmless. If the expiry is already due, return 0
+// so epoll_wait only polls.
+int Server::epoll_timeout_ms() const {
+    std::optional<TimeMs> next = store_.next_expiry();
+    if (!next) return -1;  // no leases: sleep until a client or a signal wakes us
+    TimeMs now = clock_.now();
+    if (*next <= now) return 0;
+    // epoll_wait takes an int; clamp rather than overflow for very long leases.
+    TimeMs wait = *next - now;
+    return wait > static_cast<TimeMs>(std::numeric_limits<int>::max())
+               ? std::numeric_limits<int>::max()
+               : static_cast<int>(wait);
+}
+
+// Turn every lease that has run out into a logged ExpireM, the same way a request's mutation is
+// handled: encode, apply, append. The fsync in commit_and_release_replies covers these too, so the
+// task goes back to Open on disk in the same commit as everything else this iteration. No client
+// is waiting on these records; any later claim of the task is answered only after its own fsync,
+// which comes after this one in the log.
+//
+// Not wrapped in try/catch: unlike a request, nothing here depends on client input, so a throw is
+// a server bug. Letting it leave run() makes main exit, and replay rebuilds from the log (the heap
+// entries popped here are rebuilt by rearm_leases).
+void Server::expire_leases() {
+    for (const ExpireM& e : store_.collect_expired(clock_.now())) {
+        Mutation m = e;
+        std::optional<Record> record;
+        if (wal_) record = to_record(m);
+        store_.apply(m);
+        if (record) wal_->append(*record);
+    }
 }
 
 void Server::commit_and_release_replies() {

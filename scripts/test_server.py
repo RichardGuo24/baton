@@ -44,12 +44,14 @@ SERVER_ENV.setdefault("ASAN_OPTIONS", "detect_stack_use_after_return=0")
 class Server:
     """A baton-server child process on a free port."""
 
-    def __init__(self, wal: str | None = None, env: dict[str, str] | None = None) -> None:
+    def __init__(self, wal: str | None = None, env: dict[str, str] | None = None,
+                 lease_ms: int | None = None) -> None:
         """In memory (--no-wal) by default; pass a path to run durably on that log.
-        `env` adds to (or overrides) the server's environment."""
+        `env` adds to (or overrides) the server's environment. `lease_ms` shortens leases."""
         storage = ["--wal", wal] if wal else ["--no-wal"]
+        lease = ["--lease-ms", str(lease_ms)] if lease_ms else []
         self.proc = subprocess.Popen(
-            [SERVER, "--host", "127.0.0.1", "--port", "0", *storage],
+            [SERVER, "--host", "127.0.0.1", "--port", "0", *storage, *lease],
             stderr=subprocess.PIPE,
             text=True,
             env={**SERVER_ENV, **(env or {})},
@@ -373,7 +375,9 @@ def task_summary(server: Server) -> list[tuple]:
     return [(t["id"], t["title"], t["state"], t.get("holder"), t.get("summary")) for t in tasks]
 
 
-class WalTest(unittest.TestCase):
+class DurableServerTest(unittest.TestCase):
+    """Helpers for tests that run the server on a log in a temp directory and restart it."""
+
     def setUp(self) -> None:
         self.dir = tempfile.TemporaryDirectory()
         self.wal = os.path.join(self.dir.name, "baton.wal")
@@ -388,8 +392,8 @@ class WalTest(unittest.TestCase):
             self.assertNotIn("runtime error:", log, log)
         self.dir.cleanup()
 
-    def start(self, env: dict[str, str] | None = None) -> Server:
-        s = Server(wal=self.wal, env=env)
+    def start(self, env: dict[str, str] | None = None, lease_ms: int | None = None) -> Server:
+        s = Server(wal=self.wal, env=env, lease_ms=lease_ms)
         self.servers.append(s)
         return s
 
@@ -408,6 +412,8 @@ class WalTest(unittest.TestCase):
         self.assertTrue(a.call("complete", agent="agent-a", task=1, text="finished")["ok"])
         self.assertTrue(a.call("claim", agent="agent-b", task=2)["ok"])
 
+
+class WalTest(DurableServerTest):
     def test_state_survives_clean_restart(self) -> None:
         s = self.start()
         self.make_some_state(s)
@@ -533,6 +539,106 @@ class WalTest(unittest.TestCase):
         c.call("list")
         self.assertFalse(c.call("claim", agent="a", task=99)["ok"])
         self.assertIn("wal: 0 records in 0 fsyncs", self.stop(s))
+
+
+# ---------------------------------------------------------------------------------------------
+# Leases: real time, short leases (--lease-ms), so expiry is observable in well under a second.
+# ---------------------------------------------------------------------------------------------
+
+LEASE_MS = 400
+
+
+def state_of(c: Client, task: int) -> dict:
+    return next(t for t in c.call("list")["tasks"] if t["id"] == task)
+
+
+class LeaseTest(DurableServerTest):
+    """Every server here has a short lease."""
+
+    def start(self, env: dict[str, str] | None = None, lease_ms: int | None = LEASE_MS) -> Server:
+        return super().start(env=env, lease_ms=lease_ms)
+
+    def test_idle_server_expires_the_lease_on_its_own(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="t")
+        self.assertTrue(c.call("claim", agent="a", task=1)["ok"])
+        # Send nothing for longer than the lease. Within an iteration, expiries are handled AFTER
+        # requests, so if the loop had not woken up by itself, this list would still see the task
+        # as claimed. Seeing it open proves the epoll_wait timeout fired.
+        time.sleep(LEASE_MS / 1000 + 0.3)
+        self.assertEqual(state_of(c, 1)["state"], "open")
+        # The agent that lost it is told, in words, and can't complete it.
+        r = c.call("complete", agent="a", task=1, text="too late")
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["code"], "NOT_HOLDER")
+        self.assertIn("lease expired", r["message"])
+        # Someone else can take it, and sees it is the second attempt.
+        r = c.call("claim", agent="b", task=1)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["task"]["attempts"], 2)
+
+    def test_reclaim_is_on_time(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="t")
+        claimed_at = time.monotonic()
+        c.call("claim", agent="a", task=1)
+        while state_of(c, 1)["state"] != "open":
+            time.sleep(0.01)
+        took = time.monotonic() - claimed_at
+        self.assertGreaterEqual(took, LEASE_MS / 1000 - 0.02)  # not early...
+        self.assertLess(took, LEASE_MS / 1000 + 0.25)  # ...and not much late
+
+    def test_heartbeats_keep_the_lease(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="t")
+        c.call("claim", agent="a", task=1)
+        end = time.monotonic() + 3 * LEASE_MS / 1000
+        while time.monotonic() < end:
+            r = c.call("heartbeat", agent="a", task=1)
+            self.assertTrue(r["ok"], r)
+            time.sleep(LEASE_MS / 4000)
+        t = state_of(c, 1)
+        self.assertEqual((t["state"], t["holder"]), ("claimed", "a"))
+        self.assertTrue(c.call("complete", agent="a", task=1, text="done")["ok"])
+
+    def test_heartbeat_from_another_agent_is_refused(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="t")
+        c.call("claim", agent="a", task=1)
+        r = c.call("heartbeat", agent="b", task=1)
+        self.assertEqual(r["code"], "NOT_HOLDER")
+        self.assertEqual(r["held_by"]["agent"], "a")
+
+    def test_expiry_is_logged_and_survives_restart(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="t")
+        c.call("claim", agent="a", task=1)
+        while state_of(c, 1)["state"] != "open":
+            time.sleep(0.01)
+        self.stop(s, signal.SIGKILL)
+        records = decode_log(Path(self.wal).read_bytes())
+        self.assertEqual([r[0] for r in records], [1, 2, 7])  # Create, Claim, Expire
+        self.assertEqual(state_of(self.start().connect(), 1)["state"], "open")
+
+    def test_restart_gives_held_tasks_a_fresh_lease(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="t")
+        c.call("claim", agent="a", task=1)
+        self.stop(s, signal.SIGKILL)
+        time.sleep(LEASE_MS / 1000 + 0.1)  # down for longer than the whole lease
+        c2 = self.start().connect()
+        # Still held right after restart: the dead time doesn't count against the agent...
+        t = state_of(c2, 1)
+        self.assertEqual(t["state"], "claimed")
+        self.assertGreater(t["lease_expires_in_ms"], LEASE_MS // 2)
+        # ...and a live agent keeps it by heartbeating.
+        self.assertTrue(c2.call("heartbeat", agent="a", task=1)["ok"])
 
 
 if __name__ == "__main__":

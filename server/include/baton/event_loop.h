@@ -78,6 +78,8 @@ class Server {
     void on_readable(Connection& c);
     void handle_line(Connection& c, std::string_view line);
     void commit_and_release_replies();
+    int epoll_timeout_ms() const;
+    void expire_leases();
     void flush(Connection& c);
     void update_interest(Connection& c);
     void mark_for_close(Connection& c);
