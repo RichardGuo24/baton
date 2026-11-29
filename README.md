@@ -6,7 +6,7 @@ Agents connect over [MCP](https://modelcontextprotocol.io). They claim tasks, **
 
 The server is written from scratch in C++20: a single-threaded `epoll` event loop, a write-ahead log with replay-based crash recovery, a lease heap, and a path trie for hierarchical file locks.
 
-> **Status:** early development. The protocol, MCP shim, epoll event loop, create/claim/complete, and the write-ahead log with group commit and crash recovery work; leases and locks are being built now. See [Roadmap](#roadmap).
+> **Status:** early development. The protocol, MCP shim, epoll event loop, create/claim/complete, the write-ahead log with group commit and crash recovery, leases with expiry, and handoff notes work; path locks are being built now. See [Roadmap](#roadmap).
 
 ## How it works
 
@@ -56,6 +56,7 @@ Run the server and poke it directly:
 ```bash
 ./build/server/baton-server --port 7000 --wal baton.wal   # durable: replays baton.wal on start
 ./build/server/baton-server --port 7000 --no-wal          # in memory only
+./build/server/baton-server --port 7000 --lease-ms 500    # short leases, for tests only
 python3 scripts/smoke.py
 ```
 
@@ -119,7 +120,7 @@ Tools the agent gets: `create_task`, `list_tasks`, `claim_task`, `lock_paths`, `
 - [x] Wire protocol, mutation codec, MCP shim, CI
 - [x] Week 1: epoll event loop; create, list, claim, complete in memory
 - [x] Week 2: write-ahead log, replay, `kill -9` crash test
-- [ ] Week 3: leases with expiry, handoff notes
+- [x] Week 3: leases with expiry, handoff notes
 - [ ] Week 4: hierarchical path locks
 - [ ] Week 5: load generator, benchmarks, `perf`, dogfood with real agents
 - [ ] Week 6: Kubernetes chaos test (kind, then GKE via Terraform)

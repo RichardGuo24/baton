@@ -232,7 +232,7 @@ Kubernetes is used to prove fault tolerance at scale, not to scale the server: o
 2. Every `complete_task` that got "ok" is still Done after any number of restarts.
 3. No two tasks ever held overlapping paths at the same time.
 4. Every task held by a killed agent returned to Open within one lease period (+ 1 s slack).
-5. Notes are never lost: the count after recovery equals the count acknowledged.
+5. Notes are never lost: every acknowledged note is present after recovery, and every present note was actually sent. (Not "count equals acknowledged": a crash can make a note durable while losing its reply.)
 
 **Test layers**
 

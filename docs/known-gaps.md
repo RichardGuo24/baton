@@ -65,6 +65,44 @@ cheaper. Kept `fsync` because the design doc says so.
 
 - **Fix:** measure both in week 5; switch if the difference shows.
 
+## Leases and notes (week 3)
+
+### Leases run on the wall clock
+`SystemClock` reads `std::chrono::system_clock`, which jumps when NTP or an admin corrects the
+time. A step backwards makes leases last longer than they should; a step forwards expires them
+early, so a healthy agent can lose its task. (`epoll_wait`'s timeout is relative, so the loop
+doesn't hang, but the expiry it compares against has moved.)
+
+- **Fix:** compute leases from `steady_clock`, which never jumps, and keep wall-clock time only
+  for the timestamps shown to people. After a restart `rearm_leases` already starts every lease
+  fresh, so steady-clock values never need to survive one.
+
+### An agent whose lease expired can't leave a last note
+Only the holder may add notes, so a slow agent that comes back after expiry is told
+`NOT_HOLDER`, and anything it learned is lost unless it claims the task again.
+
+- **Why it's this way:** letting anyone note a task would interleave two agents' notes.
+- **Fix if needed:** accept notes from the previous holder for a grace period, marked as late.
+
+### Restart extends every lease
+Heartbeats aren't logged, so after a restart every claimed task gets a fresh full lease. A task
+held by an agent that died just before the restart stays held for up to one more lease.
+
+- **Why it's this way:** logging heartbeats would roughly triple log writes (design decision).
+
+### Timing-based tests could flake on a slow machine
+The lease end-to-end tests expect reclaim within 250 ms of a 400 ms lease, and the crash test
+expects every reclaim within lease + 1 s. With sanitizers on a loaded CI runner, a stall longer
+than that would fail them without a real bug. They have been stable locally (5 back-to-back runs
+of `LeaseTest`, 150 crash-test kills).
+
+- **Fix if it happens:** widen the slack, or run timing checks only in non-sanitizer builds.
+
+### Crash-test invariant 1 can miss violations
+The checker only knows a holder's lease from acknowledged claim and heartbeat replies, and treats
+a sent-but-unacknowledged release as a release. Some real double-holds could slip through; none
+can be reported falsely. Server-side tracing of lease ownership would make the check exact.
+
 ## Protocol and leases (from docs/design.md)
 
 ### Retries can repeat non-idempotent writes
