@@ -117,7 +117,7 @@ TEST(TaskStore, HeartbeatExtendsLeaseAndOldEntryIsStale) {
     EXPECT_EQ(s.collect_expired(T0 + 30'000 + kDefaultLeaseMs).size(), 1u);
 }
 
-TEST(TaskStore, DISABLED_NextClaimerSeesNotes) {
+TEST(TaskStore, NextClaimerSeesNotes) {
     TaskStore s;
     run(s, req(Op::Create), T0);
     run(s, req(Op::Claim, "c", 1), T0);
@@ -129,7 +129,7 @@ TEST(TaskStore, DISABLED_NextClaimerSeesNotes) {
     (void)claimed;
 }
 
-TEST(TaskStore, DISABLED_ReplayingMutationsRebuildsSameState) {
+TEST(TaskStore, ReplayingMutationsRebuildsSameState) {
     TaskStore live;
     std::vector<Mutation> log;
     auto step = [&](const Request& r, TimeMs now) {
@@ -234,8 +234,7 @@ TEST(TaskStore, UnsupportedOpsAreRefusedNotCrashed) {
     TaskStore s;
     run(s, req(Op::Create), T0);
     run(s, req(Op::Claim, "a", 1), T0);
-    EXPECT_EQ(error_of(s, req(Op::Note, "a", 1, {}, "x"), T0), ErrorCode::BadRequest);
-    EXPECT_EQ(error_of(s, req(Op::Release, "a", 1), T0), ErrorCode::BadRequest);
+    // Only lock is left unbuilt (week 4); note and release work since week 3.
     EXPECT_EQ(error_of(s, req(Op::Lock, "a", 1, {"src/"}), T0), ErrorCode::BadRequest);
 }
 
@@ -370,4 +369,98 @@ TEST(TaskStore, RearmGivesEveryHeldTaskAFreshLease) {
     EXPECT_EQ(replayed.next_expiry(), std::optional<TimeMs>(restart + L));
     EXPECT_TRUE(replayed.collect_expired(restart + L - 1).empty());
     EXPECT_EQ(replayed.collect_expired(restart + L).size(), 1u);
+}
+
+// ---- Week 3: notes and release ----
+
+TEST(TaskStore, OnlyTheHolderCanNoteOrRelease) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);
+    EXPECT_EQ(error_of(s, req(Op::Note, "b", 1, {}, "hi"), T0), ErrorCode::NotHolder);
+    EXPECT_EQ(error_of(s, req(Op::Release, "b", 1), T0), ErrorCode::NotHolder);
+    EXPECT_EQ(error_of(s, req(Op::Note, "a", 2, {}, "hi"), T0), ErrorCode::NotFound);
+    run(s, req(Op::Complete, "a", 1), T0);
+    EXPECT_EQ(error_of(s, req(Op::Note, "a", 1, {}, "after"), T0), ErrorCode::NotHolder);
+}
+
+TEST(TaskStore, ReleaseReopensAndKeepsTheReasonAsANote) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1, {"src/"}), T0);
+    run(s, req(Op::Note, "a", 1, {}, "half done"), T0 + 1);
+    run(s, req(Op::Release, "a", 1, {}, "blocked on the loader"), T0 + 2);
+    const Task* t = s.find(1);
+    EXPECT_EQ(t->state, TaskState::Open);
+    EXPECT_TRUE(t->holder.empty());
+    EXPECT_TRUE(t->paths.empty());
+    ASSERT_EQ(t->notes.size(), 2u);
+    EXPECT_EQ(t->notes[1].text, "Released: blocked on the loader");
+    // The claim response is how the next agent reads them.
+    json claimed = run(s, req(Op::Claim, "b", 1), T0 + 3);
+    EXPECT_EQ(claimed["task"]["notes"].size(), 2u);
+    EXPECT_EQ(claimed["task"]["notes"][0]["agent"], "a");
+}
+
+TEST(TaskStore, ReleaseWithoutReasonAddsNoNote) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);
+    run(s, req(Op::Release, "a", 1), T0);
+    EXPECT_TRUE(s.find(1)->notes.empty());
+}
+
+// The case only the generation check catches: a is released and b claims in the same
+// millisecond, so b's lease has exactly the expiry of a's leftover heap entry. When that entry
+// comes due it must not expire b's claim early... it is b's real expiry too, so b expires once,
+// at the right time, with b's generation.
+TEST(TaskStore, LeftoverEntryFromAnEarlierClaimIsStale) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);  // entry (T0+L, gen 1)
+    run(s, req(Op::Release, "a", 1), T0);
+    run(s, req(Op::Claim, "b", 1), T0);  // entry (T0+L, gen 2), same expiry
+    auto expired = s.collect_expired(T0 + L);
+    ASSERT_EQ(expired.size(), 1u);
+    EXPECT_EQ(expired[0].lease_gen, 2u);
+}
+
+// Heartbeat after a release: the task is open, so the agent is told it no longer holds it.
+TEST(TaskStore, HeartbeatAfterReleaseIsRefused) {
+    TaskStore s;
+    run(s, req(Op::Create), T0);
+    run(s, req(Op::Claim, "a", 1), T0);
+    run(s, req(Op::Release, "a", 1), T0);
+    auto hb = s.heartbeat("a", 1, T0 + 1);
+    ASSERT_TRUE(std::holds_alternative<StoreError>(hb));
+    EXPECT_EQ(std::get<StoreError>(hb).code, ErrorCode::NotHolder);
+}
+
+// Every week 3 mutation through the WAL encoding and back.
+TEST(TaskStore, ReplayWithNotesReleaseAndExpiryRebuildsSameState) {
+    TaskStore live;
+    std::vector<Mutation> log;
+    auto step = [&](const Request& r, TimeMs now) {
+        PrepareResult p = live.prepare(r, now);
+        ASSERT_TRUE(std::holds_alternative<Mutation>(p));
+        log.push_back(std::get<Mutation>(p));
+        live.apply(log.back());
+    };
+    step(req(Op::Create), T0);
+    step(req(Op::Create), T0);
+    step(req(Op::Claim, "a", 1), T0);
+    step(req(Op::Note, "a", 1, {}, "started"), T0 + 1);
+    step(req(Op::Release, "a", 1, {}, "stuck"), T0 + 2);
+    step(req(Op::Claim, "b", 1), T0 + 3);
+    step(req(Op::Claim, "c", 2), T0 + 3);
+    for (const ExpireM& e : live.collect_expired(T0 + 3 + L)) {
+        log.push_back(e);
+        live.apply(log.back());
+    }
+
+    TaskStore replayed;
+    for (const auto& m : log) replayed.apply(from_record(to_record(m)));
+    EXPECT_EQ(replayed.list(std::nullopt, T0), live.list(std::nullopt, T0));
+    EXPECT_EQ(replayed.find(1)->notes.size(), 2u);
+    EXPECT_EQ(replayed.find(1)->state, TaskState::Open);
 }

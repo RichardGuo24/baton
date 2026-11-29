@@ -39,13 +39,15 @@ PrepareResult TaskStore::prepare(const Request& req, TimeMs now) const {
             return prepare_claim(req, now);
         case Op::Complete:
             return prepare_complete(req, now);
-        case Op::Lock:
         case Op::Note:
+            return prepare_note(req, now);
         case Op::Release:
-            // Week 1 builds create/claim/complete only. Say so plainly instead of crashing.
+            return prepare_release(req, now);
+        case Op::Lock:
+            // Week 4. Say so plainly instead of crashing.
             return StoreError{ErrorCode::BadRequest,
-                              "This server does not support '" + std::string(to_string(req.op)) +
-                                  "' yet. Use create, list, claim and complete for now."};
+                              "This server does not support 'lock' yet. Claim the task with the "
+                              "paths you need instead."};
         case Op::List:
         case Op::Heartbeat:
             // Not mutations: the event loop answers these directly. Reaching here is a server bug.
@@ -138,6 +140,19 @@ PrepareResult TaskStore::prepare_complete(const Request& req, TimeMs now) const 
     return CompleteM{id, req.agent, req.text, now};
 }
 
+PrepareResult TaskStore::prepare_note(const Request& req, TimeMs now) const {
+    // Only the holder may add notes. An agent whose lease expired may still have useful progress
+    // to report, but letting it write onto a task someone else now holds would interleave two
+    // agents' stories. It is told it lost the task, and can claim it again if it's open.
+    if (auto err = holder_error(*req.task, req.agent)) return *err;
+    return NoteM{*req.task, req.agent, req.text, now};
+}
+
+PrepareResult TaskStore::prepare_release(const Request& req, TimeMs now) const {
+    if (auto err = holder_error(*req.task, req.agent)) return *err;
+    return ReleaseM{*req.task, req.agent, req.text, now};
+}
+
 // " Open tasks you could take instead: 4, 6." (at most 5 ids), or "" if there are none.
 std::string TaskStore::open_suggestions() const {
     if (open_.empty()) return "";
@@ -203,8 +218,27 @@ json TaskStore::apply(const Mutation& m) {
                 return json{{"task", task_to_json(t, c.ts)}};
             },
             [](const LockM&) -> json { todo("apply(LockM), week 4"); },
-            [](const NoteM&) -> json { todo("apply(NoteM), week 3"); },
-            [](const ReleaseM&) -> json { todo("apply(ReleaseM), week 3"); },
+            [this](const NoteM& n) -> json {
+                // Notes are append-only and belong to the task, not the attempt: they survive
+                // expiry, release and re-claim, so whoever claims next reads the whole history.
+                Task& t = tasks_.at(n.task);
+                t.notes.push_back(Note{n.agent, n.ts, n.text});
+                return json{{"task", task_to_json(t, n.ts)}};
+            },
+            [this](const ReleaseM& r) -> json {
+                Task& t = tasks_.at(r.task);
+                // Keep a non-empty reason as one more note, so the next claimer learns why the
+                // last agent stopped. Otherwise it would be in the log but nowhere in the state.
+                if (!r.reason.empty()) t.notes.push_back(Note{r.agent, r.ts, "Released: " + r.reason});
+                t.state = TaskState::Open;
+                t.holder.clear();
+                t.lease_expiry = 0;
+                t.paths.clear();  // TODO(week 4): unlock these in the trie
+                open_.insert(r.task);
+                // Its heap entry stays, and is skipped as stale when it comes due: the task is no
+                // longer Claimed, and if it is claimed again first, lease_gen will have moved on.
+                return json{{"task", task_to_json(t, r.ts)}};
+            },
             [this](const ExpireM& e) -> json {
                 // collect_expired already checked this lease is current (right generation, not
                 // renewed, still claimed), and logged that decision as this record. Replay just

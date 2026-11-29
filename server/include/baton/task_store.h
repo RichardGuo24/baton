@@ -76,6 +76,8 @@ class TaskStore {
     PrepareResult prepare_create(const Request& req, TimeMs now) const;
     PrepareResult prepare_claim(const Request& req, TimeMs now) const;
     PrepareResult prepare_complete(const Request& req, TimeMs now) const;
+    PrepareResult prepare_note(const Request& req, TimeMs now) const;
+    PrepareResult prepare_release(const Request& req, TimeMs now) const;
     std::optional<StoreError> holder_error(TaskId id, const AgentId& agent) const;
     std::string open_suggestions() const;
 

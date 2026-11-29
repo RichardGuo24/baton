@@ -116,7 +116,7 @@ Agents see seven MCP tools. The shim maps each to one request on the TCP protoco
 | `lock_paths` | `lock` | task_id, paths | ok, or who holds what | Yes |
 | `add_note` | `note` | task_id, text | ok | Yes |
 | `complete_task` | `complete` | task_id, summary (`text`) | ok; locks released | Yes |
-| `release_task` | `release` | task_id, reason (`text`) | ok; task back to open | Yes |
+| `release_task` | `release` | task_id, reason (`text`) | ok; task back to open; a non-empty reason is kept as a note ("Released: ...") for the next claimer | Yes |
 
 **Wire protocol.** Newline-delimited JSON over TCP, one request per line, one response per line, matched by `req_id`. The shim fills in `agent`.
 

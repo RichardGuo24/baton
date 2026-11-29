@@ -641,6 +641,42 @@ class LeaseTest(DurableServerTest):
         self.assertTrue(c2.call("heartbeat", agent="a", task=1)["ok"])
 
 
+    # ---- notes and release ----
+
+    def test_handoff_notes_survive_expiry_and_restart(self) -> None:
+        # The design doc's story: C notes progress, then dies; its lease expires; the server is
+        # restarted for good measure; A claims the task and reads C's note.
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="add inference route")
+        c.call("claim", agent="agent-c", task=1)
+        self.assertTrue(c.call("note", agent="agent-c", task=1,
+                               text="loader refactored; tests failing on empty payload")["ok"])
+        while state_of(c, 1)["state"] != "open":  # agent-c stops heartbeating
+            time.sleep(0.01)
+        self.stop(s, signal.SIGKILL)
+        r = self.start().connect().call("claim", agent="agent-a", task=1)
+        self.assertTrue(r["ok"], r)
+        notes = r["task"]["notes"]
+        self.assertEqual([(n["agent"], n["text"]) for n in notes],
+                         [("agent-c", "loader refactored; tests failing on empty payload")])
+        self.assertEqual(r["task"]["attempts"], 2)
+
+    def test_release_hands_the_task_back_with_its_reason(self) -> None:
+        s = self.start()
+        c = s.connect()
+        c.call("create", title="t")
+        c.call("claim", agent="a", task=1)
+        self.assertEqual(c.call("release", agent="b", task=1)["code"], "NOT_HOLDER")
+        self.assertTrue(c.call("release", agent="a", task=1, text="needs a schema change")["ok"])
+        r = c.call("claim", agent="b", task=1)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["task"]["notes"][-1]["text"], "Released: needs a schema change")
+        # a's leftover lease must not take the task away from b early.
+        time.sleep(LEASE_MS / 2000)
+        self.assertEqual(state_of(c, 1)["holder"], "b")
+
+
 if __name__ == "__main__":
     if not Path(SERVER).exists():
         sys.exit(f"server binary not found at {SERVER}; build it or set BATON_SERVER")
