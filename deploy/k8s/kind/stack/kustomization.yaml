@@ -1,0 +1,5 @@
+resources:
+  - ../../base/stack
+replicas:
+  - name: baton-agent
+    count: 20

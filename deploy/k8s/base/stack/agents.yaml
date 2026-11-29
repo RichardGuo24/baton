@@ -1,0 +1,41 @@
+# Simulated agents (scripts/agent_sim.py). The chaos job deletes these at random, and each one
+# also crashes on purpose now and then; the Deployment keeps the count up.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: baton-agent
+  namespace: baton
+spec:
+  replicas: 20
+  selector:
+    matchLabels:
+      app: baton-agent
+  template:
+    metadata:
+      labels:
+        app: baton-agent
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: agent
+          image: baton-tools:dev
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "agent_sim.py"]
+          env:
+            - {name: BATON_HOST, value: baton-0.baton}
+            - {name: BATON_PORT, value: "7000"}
+            - {name: HEARTBEAT_S, value: "1"}  # a third of the server's 3 s lease
+            - {name: LEDGER_DIR, value: /ledger}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+          volumeMounts:
+            - name: ledger
+              mountPath: /ledger
+      volumes:
+        # Each agent appends what it sent and what was acknowledged to /ledger/<agent>.jsonl. Pod
+        # logs vanish with deleted pods, so this lives on the node instead. hostPath only works
+        # because every pod is on ONE node (kind, or a one-node GKE pool); see known-gaps.md.
+        - name: ledger
+          hostPath:
+            path: /var/baton-ledger
+            type: DirectoryOrCreate

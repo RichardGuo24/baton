@@ -1,0 +1,51 @@
+# The chaos job may list and delete pods in this namespace, and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: baton-chaos
+  namespace: baton
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: baton-chaos
+  namespace: baton
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: baton-chaos
+  namespace: baton
+subjects:
+  - kind: ServiceAccount
+    name: baton-chaos
+    namespace: baton
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: baton-chaos
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: baton-chaos
+  namespace: baton
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: baton-chaos
+      restartPolicy: Never
+      containers:
+        - name: chaos
+          image: baton-tools:dev
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "chaos.py"]
+          env:
+            - {name: DURATION_S, value: "120"}
+            - {name: INTERVAL_S, value: "2"}
+            - {name: SERVER_KILL_RATE, value: "0.15"}

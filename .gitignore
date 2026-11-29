@@ -9,3 +9,8 @@ __pycache__/
 .idea/
 .vscode/
 .DS_Store
+# Terraform state and plugins (deploy/terraform). State can hold secrets; never commit it.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
