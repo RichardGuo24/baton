@@ -36,10 +36,10 @@ struct Record {
 
 inline constexpr size_t kRecordHeaderBytes = 4 + 4;  // len + crc32
 
-// TODO(richard): standard CRC-32 (polynomial 0xEDB88320, reflected). crc32("123456789") == 0xCBF43926.
+// Standard CRC-32 (polynomial 0xEDB88320, reflected; same as zlib). crc32("123456789") == 0xCBF43926.
 uint32_t crc32(std::string_view data);
 
-// TODO(richard): serialize one record into the layout above.
+// Serializes one record into the layout above.
 std::string encode_record(const Record& r);
 
 enum class DecodeStatus {
@@ -54,7 +54,8 @@ struct DecodeResult {
     size_t consumed = 0;  // bytes used from the front of buf (only meaningful when Ok)
 };
 
-// TODO(richard): decode one record from the front of buf.
+// Decodes one record from the front of buf. Trailing bytes after the record are left alone;
+// `consumed` says where the next record starts.
 DecodeResult decode_record(std::string_view buf);
 
 class WalError : public std::runtime_error {

@@ -24,12 +24,12 @@ std::string read_all(const std::string& p) {
 }
 }  // namespace
 
-TEST(Wal, DISABLED_Crc32KnownVector) {
+TEST(Wal, Crc32KnownVector) {
     EXPECT_EQ(crc32("123456789"), 0xCBF43926u);
     EXPECT_EQ(crc32(""), 0u);
 }
 
-TEST(Wal, DISABLED_EncodeDecodeRoundTrip) {
+TEST(Wal, EncodeDecodeRoundTrip) {
     Record r{RecordType::Note, R"({"task":1,"text":"hi"})"};
     std::string bytes = encode_record(r);
     EXPECT_EQ(bytes.size(), kRecordHeaderBytes + 1 + r.payload.size());
@@ -39,7 +39,7 @@ TEST(Wal, DISABLED_EncodeDecodeRoundTrip) {
     EXPECT_EQ(d.consumed, bytes.size());
 }
 
-TEST(Wal, DISABLED_DecodeDetectsTornAndCorrupt) {
+TEST(Wal, DecodeDetectsTornAndCorrupt) {
     std::string bytes = encode_record(Record{RecordType::Create, "{}"});
     EXPECT_EQ(decode_record(std::string_view(bytes).substr(0, bytes.size() - 1)).status,
               DecodeStatus::Incomplete);
@@ -47,6 +47,52 @@ TEST(Wal, DISABLED_DecodeDetectsTornAndCorrupt) {
     std::string flipped = bytes;
     flipped.back() ^= 0x01;
     EXPECT_EQ(decode_record(flipped).status, DecodeStatus::Corrupt);
+}
+
+// Bytes >= 0x80 catch sign-extension bugs when reading the little-endian length and CRC (char is
+// signed on x86). A 300-byte payload makes the length's second byte non-zero, so byte order matters.
+TEST(Wal, EncodeIsLittleEndianAndHandlesHighBytes) {
+    Record r{RecordType::Expire, std::string(300, '\xff')};
+    std::string bytes = encode_record(r);
+    // len = 1 (type) + 300 = 301 = 0x012D, least significant byte first.
+    EXPECT_EQ(static_cast<unsigned char>(bytes[0]), 0x2D);
+    EXPECT_EQ(static_cast<unsigned char>(bytes[1]), 0x01);
+    EXPECT_EQ(bytes[2], 0);
+    EXPECT_EQ(bytes[3], 0);
+    EXPECT_EQ(static_cast<unsigned char>(bytes[8]), static_cast<uint8_t>(RecordType::Expire));
+    DecodeResult d = decode_record(bytes);
+    ASSERT_EQ(d.status, DecodeStatus::Ok);
+    EXPECT_EQ(d.record, r);
+}
+
+// Replay decodes a whole file by calling decode_record repeatedly, advancing by `consumed`.
+TEST(Wal, DecodeBackToBackRecords) {
+    Record a{RecordType::Create, R"({"title":"a"})"};
+    Record b{RecordType::Claim, R"({"task":1})"};
+    std::string bytes = encode_record(a) + encode_record(b);
+
+    DecodeResult first = decode_record(bytes);
+    ASSERT_EQ(first.status, DecodeStatus::Ok);
+    EXPECT_EQ(first.record, a);
+
+    DecodeResult second = decode_record(std::string_view(bytes).substr(first.consumed));
+    ASSERT_EQ(second.status, DecodeStatus::Ok);
+    EXPECT_EQ(second.record, b);
+    EXPECT_EQ(first.consumed + second.consumed, bytes.size());
+}
+
+// A record whose stored CRC was damaged (rather than its body) is also Corrupt.
+TEST(Wal, DecodeDetectsDamagedCrcField) {
+    std::string bytes = encode_record(Record{RecordType::Note, "x"});
+    bytes[5] ^= 0x10;
+    EXPECT_EQ(decode_record(bytes).status, DecodeStatus::Corrupt);
+}
+
+// A zero length is never written by encode_record (the type byte is always there). Zeros are what a
+// file shows when its size was extended but the data never reached disk, so they count as damage.
+TEST(Wal, DecodeTreatsZeroLengthAsCorrupt) {
+    std::string zeros(16, '\0');
+    EXPECT_EQ(decode_record(zeros).status, DecodeStatus::Corrupt);
 }
 
 TEST(Wal, DISABLED_WriterThenReplay) {
