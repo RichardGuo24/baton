@@ -38,8 +38,17 @@ LEDGER_DIR = os.environ.get("LEDGER_DIR", "/ledger")
 HEARTBEAT_S = float(os.environ.get("HEARTBEAT_S", "1"))
 CRASH_RATE = float(os.environ.get("CRASH_RATE", "0.05"))  # per task
 WORK_S = float(os.environ.get("WORK_S", "1.5"))  # mean time spent on a task
+STEP_S = float(os.environ.get("STEP_S", "1"))  # scales the pause between notes (the demo slows it)
 # A new id per process: a restarted container is a different agent as far as Baton is concerned.
 AGENT = os.environ.get("AGENT_ID", f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}")
+# What a note says. The bracketed suffix keeps every note's text unique, which the invariant
+# check relies on to match "sent" with "acked".
+NOTE_PHRASES = [
+    "Read the existing code and tests", "Sketched the approach", "First draft compiles",
+    "Tests failing on empty payload", "Fixed the edge case, rerunning tests", "Refactored the helper",
+    "Waiting on a lock for the loader", "Docs updated", "Benchmarked: no regression",
+    "Half done; route handler left", "Found a second call site", "All tests green locally",
+]
 PATH_POOL = ["src/", "src/api/", "src/api/routes.py", "src/parser/", "docs/", "README.md",
              "tests/", "tests/unit/", "models/", "models/loader.py"]
 
@@ -128,9 +137,9 @@ def work_on_task(conn: Conn, log: Ledger, rng: random.Random, state: dict) -> No
     deadline = time.monotonic() + rng.expovariate(1 / WORK_S)
     k = 0
     while time.monotonic() < deadline:
-        time.sleep(rng.uniform(0.05, 0.3))
+        time.sleep(rng.uniform(0.05, 0.3) * STEP_S)
         if rng.random() < 0.3:
-            text = f"{AGENT} note {k} on {task}"
+            text = f"{rng.choice(NOTE_PHRASES)} [{AGENT} {k}]"
             k += 1
             log.write("note_sent", task=task, text=text)
             r = conn.call("note", task=task, text=text)

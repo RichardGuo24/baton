@@ -80,6 +80,7 @@ scripts/dev.sh crash --kills 150   # kill -9 crash test: load, kill, restart, ch
 scripts/dev.sh bench            # Release build + benchmarks (docs/benchmarks.md)
 scripts/dev.sh perf             # Release build + perf CPU profile
 scripts/docker_chaos.sh 20 120  # chaos test in containers: 20 agents, server and agents SIGKILLed
+scripts/dev.sh demo             # live dashboard of simulated agents: http://localhost:8080
 scripts/dev.sh build            # just build
 scripts/dev.sh server           # run baton-server on 127.0.0.1:7000, reachable from the Mac
 scripts/dev.sh shell            # shell in the container (repo at /baton, build at /build)
