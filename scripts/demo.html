@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baton Live</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1c1a; --muted: #6f6c66; --line: #e4e1da;
+    --soft: #f0eee8; --ok: #2f7d4f; --warn: #b26b00; --bad: #b3372b; --accent: #3b5bdb;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413; --panel: #1d1d1b; --ink: #ecebe6; --muted: #9a978f; --line: #2e2d2a;
+      --soft: #262523; --ok: #5cbf83; --warn: #e0a341; --bad: #e46a5c; --accent: #7d95f5;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans); }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center;
+    padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+    position: sticky; top: 0; z-index: 2;
+  }
+  h1 { font-size: 16px; margin: 0; letter-spacing: .02em; }
+  h1 span { color: var(--muted); font-weight: 400; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 99px;
+    background: var(--soft); font-size: 12px; font-weight: 600;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .down .dot { background: var(--bad); animation: blink .6s infinite alternate; }
+  @keyframes blink { to { opacity: .25; } }
+  .counts { display: flex; gap: 16px; color: var(--muted); font-size: 13px; }
+  .counts b { color: var(--ink); font-size: 15px; font-variant-numeric: tabular-nums; }
+  .controls { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; }
+  button {
+    font: 600 12px var(--sans); padding: 7px 12px; border-radius: 8px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  }
+  button:hover { border-color: var(--muted); }
+  button.danger { color: var(--bad); }
+  main {
+    display: grid; gap: 16px; padding: 16px 20px 40px;
+    grid-template-columns: minmax(300px, 1.1fr) minmax(360px, 1.4fr) minmax(300px, 1fr);
+  }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  section {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px; min-width: 0;
+  }
+  h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+    margin: 0 0 10px; font-weight: 700;
+  }
+  .stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  /* agents */
+  .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+  .agent {
+    border: 1px solid var(--line); border-left: 4px solid var(--c); border-radius: 10px;
+    padding: 10px; background: var(--panel); transition: opacity .3s;
+  }
+  .agent.dead { opacity: .45; border-left-style: dashed; }
+  .agent .name { font: 600 13px var(--mono); display: flex; justify-content: space-between; }
+  .agent .status { font-size: 12px; color: var(--muted); margin-top: 4px; min-height: 34px; }
+  .agent .status b { color: var(--ink); font-weight: 600; }
+  .bar { height: 6px; border-radius: 99px; background: var(--soft); overflow: hidden; margin-top: 6px; }
+  .bar i { display: block; height: 100%; background: var(--c); transition: width .35s linear; }
+  .bar.low i { background: var(--bad); }
+  .tag { font: 11px var(--mono); padding: 1px 6px; border-radius: 4px; background: var(--soft);
+         color: var(--muted); }
+  /* tasks */
+  .board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .col h3 { font-size: 12px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
+  .col h3 b { color: var(--ink); }
+  .task {
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin-bottom: 8px;
+    background: var(--panel); border-left: 3px solid var(--c, var(--line));
+    animation: in .4s ease-out;
+  }
+  @keyframes in { from { transform: translateY(-4px); opacity: 0; } }
+  .task .id { font: 11px var(--mono); color: var(--muted); }
+  .task .title { font-weight: 600; font-size: 13px; margin: 2px 0; overflow-wrap: anywhere; }
+  .task .meta { font-size: 11px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px; }
+  .task.orphan { border-left-style: dashed; }
+  .orphan-note { color: var(--warn); font-weight: 600; }
+  /* locks */
+  .tree { font: 12px/1.7 var(--mono); }
+  .tree .row { display: flex; gap: 8px; align-items: center; white-space: nowrap; }
+  .tree .holder { padding: 0 6px; border-radius: 4px; color: #fff; background: var(--c); font-size: 11px; }
+  .empty { color: var(--muted); font-size: 12px; font-style: italic; }
+  /* events */
+  .feed { max-height: 520px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .ev { display: grid; grid-template-columns: 54px 1fr; gap: 8px; font-size: 12.5px;
+        animation: in .4s ease-out; }
+  .ev time { font: 11px var(--mono); color: var(--muted); padding-top: 1px; }
+  .ev .k { font: 700 10px var(--sans); text-transform: uppercase; letter-spacing: .06em;
+           margin-right: 6px; color: var(--k); }
+  .k-claim { --k: var(--accent); } .k-done { --k: var(--ok); } .k-expire { --k: var(--warn); }
+  .k-release { --k: var(--warn); } .k-kill, .k-crash, .k-server { --k: var(--bad); }
+  .k-note, .k-lock, .k-create, .k-agent { --k: var(--muted); }
+  footer { color: var(--muted); font-size: 12px; padding: 0 20px 24px; }
+  footer code { font-family: var(--mono); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Baton <span>live</span></h1>
+  <span class="pill" id="server"><span class="dot"></span><span id="server-text">connecting</span></span>
+  <div class="counts">
+    <span><b id="n-open">0</b> open</span>
+    <span><b id="n-claimed">0</b> claimed</span>
+    <span><b id="n-done">0</b> done</span>
+    <span><b id="n-agents">0</b> agents alive</span>
+  </div>
+  <div class="controls">
+    <button data-post="/add-tasks">+ 5 tasks</button>
+    <button data-post="/add-agent">+ agent</button>
+    <button class="danger" data-post="/kill-agent">Kill an agent</button>
+    <button class="danger" data-post="/kill-server">kill -9 the server</button>
+  </div>
+</header>
+
+<main>
+  <div class="stack">
+    <section>
+      <h2>Agents</h2>
+      <div class="agents" id="agents"></div>
+    </section>
+    <section>
+      <h2>Locked paths</h2>
+      <div class="tree" id="tree"></div>
+    </section>
+  </div>
+  <section>
+    <h2>Tasks</h2>
+    <div class="board">
+      <div class="col"><h3>Open <b id="c-open"></b></h3><div id="open"></div></div>
+      <div class="col"><h3>Claimed <b id="c-claimed"></b></h3><div id="claimed"></div></div>
+      <div class="col"><h3>Done <b id="c-done"></b></h3><div id="done"></div></div>
+    </div>
+  </section>
+  <section>
+    <h2>Events</h2>
+    <div class="feed" id="feed"></div>
+  </section>
+</main>
+<footer>
+  Everything shown comes from <code>baton-server</code>'s own <code>list</code> op, polled four times a
+  second; events are the differences between snapshots. Leases are 4 s, so kills show up quickly.
+</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+
+// One stable color per agent slot ("agent-3" and its restart "agent-3.1" share it).
+function hue(agent) {
+  const m = /agent-(\d+)/.exec(agent || "");
+  return m ? (Number(m[1]) * 47) % 360 : 0;
+}
+const color = (agent) => agent ? `hsl(${hue(agent)} 62% 50%)` : "var(--line)";
+
+let since = 0;
+let leaseMs = 4000;
+
+function taskCard(t, opts = {}) {
+  const c = t.holder ? color(t.holder) : (opts.doneBy ? color(opts.doneBy) : "var(--line)");
+  const meta = [];
+  if (t.holder) meta.push(`<span class="tag" style="color:${c}">${esc(t.holder)}</span>`);
+  for (const p of t.paths || []) meta.push(`<span class="tag">${esc(p)}</span>`);
+  if (t.notes?.length) meta.push(`<span class="tag">${t.notes.length} note${t.notes.length > 1 ? "s" : ""}</span>`);
+  if (t.attempts > 1) meta.push(`<span class="tag">attempt ${t.attempts}</span>`);
+  let extra = "";
+  if (t.state === "claimed") {
+    const pct = Math.max(0, Math.min(100, (t.lease_expires_in_ms / leaseMs) * 100));
+    extra = `<div class="bar ${pct < 30 ? "low" : ""}" style="--c:${c}"><i style="width:${pct}%"></i></div>`;
+    if (t.orphaned) extra += `<div class="meta orphan-note">holder is dead: lease draining</div>`;
+  }
+  return `<div class="task ${t.orphaned ? "orphan" : ""}" style="--c:${c}">
+    <div class="id">#${t.id}</div><div class="title">${esc(t.title)}</div>
+    <div class="meta">${meta.join("")}</div>${extra}</div>`;
+}
+
+function renderAgents(s) {
+  const byId = Object.fromEntries(s.claimed.map((t) => [t.holder, t]));
+  $("agents").innerHTML = s.agents.map((a) => {
+    const t = byId[a.id];
+    let status, bar = "";
+    if (!a.alive) status = "dead, restarting soon";
+    else if (t) {
+      const pct = Math.max(0, Math.min(100, (t.lease_expires_in_ms / leaseMs) * 100));
+      status = `on <b>#${t.id}</b> ${esc(t.title)}`;
+      bar = `<div class="bar ${pct < 30 ? "low" : ""}"><i style="width:${pct}%"></i></div>`;
+    } else status = "looking for work";
+    return `<div class="agent ${a.alive ? "" : "dead"}" style="--c:${color(a.id)}">
+      <div class="name"><span>${esc(a.id)}</span>${a.restarts ? `<span class="tag">×${a.restarts + 1}</span>` : ""}</div>
+      <div class="status">${status}</div>${bar}</div>`;
+  }).join("");
+}
+
+function renderTree(claimed) {
+  // Build a path tree from every lock, then print it with the holder next to each locked node.
+  const root = {children: {}};
+  for (const t of claimed) for (const p of t.paths || []) {
+    let node = root;
+    for (const seg of p.split("/").filter(Boolean)) node = node.children[seg] ??= {children: {}};
+    if (p.split("/").filter(Boolean).length === 0) node = root;
+    (node.holders ??= []).push(t);
+  }
+  const rows = [];
+  const walk = (node, name, depth) => {
+    const hs = (node.holders || []).map((t) =>
+      `<span class="holder" style="--c:${color(t.holder)}">${esc(t.holder)} · #${t.id}</span>`).join("");
+    if (name !== null) rows.push(`<div class="row" style="padding-left:${depth * 14}px">${esc(name)}${Object.keys(node.children).length ? "/" : ""} ${hs}</div>`);
+    for (const k of Object.keys(node.children).sort()) walk(node.children[k], k, depth + 1);
+  };
+  if (root.holders) rows.push(`<div class="row">/ ${root.holders.map((t) => `<span class="holder" style="--c:${color(t.holder)}">${esc(t.holder)}</span>`).join("")}</div>`);
+  walk(root, null, -1);
+  $("tree").innerHTML = rows.length ? rows.join("") : `<div class="empty">No paths locked right now.</div>`;
+}
+
+function renderEvents(events) {
+  const feed = $("feed");
+  for (const e of events) {
+    const div = document.createElement("div");
+    div.className = `ev k-${e.kind}`;
+    const t = new Date(e.t * 1000).toLocaleTimeString([], {hour12: false});
+    div.innerHTML = `<time>${t}</time><div><span class="k">${esc(e.kind)}</span>${esc(e.text)}</div>`;
+    feed.prepend(div);
+    since = Math.max(since, e.seq);
+  }
+  while (feed.children.length > 200) feed.lastChild.remove();
+}
+
+async function tick() {
+  try {
+    const s = await (await fetch(`/state?since=${since}`)).json();
+    leaseMs = s.lease_ms;
+    $("server").className = `pill ${s.server.up ? "" : "down"}`;
+    $("server-text").textContent = s.server.up
+      ? `server up${s.server.restarts ? ` · restarted ${s.server.restarts}×` : ""}`
+      : "server down: replaying log…";
+    for (const k of ["open", "claimed", "done"]) {
+      $(`n-${k}`).textContent = s.counts[k];
+      $(`c-${k}`).textContent = s.counts[k];
+    }
+    $("n-agents").textContent = s.agents.filter((a) => a.alive).length;
+    renderAgents(s);
+    $("open").innerHTML = s.open.map((t) => taskCard(t)).join("") || `<div class="empty">Nothing open.</div>`;
+    $("claimed").innerHTML = s.claimed.map((t) => taskCard(t)).join("") || `<div class="empty">Nothing claimed.</div>`;
+    $("done").innerHTML = s.done.map((t) => taskCard(t, {doneBy: (t.summary || "").split(" ")[0]})).join("");
+    renderTree(s.claimed);
+    renderEvents(s.events);
+  } catch {
+    $("server").className = "pill down";
+    $("server-text").textContent = "demo not reachable";
+  }
+}
+
+document.querySelectorAll("[data-post]").forEach((b) =>
+  b.addEventListener("click", () => fetch(b.dataset.post, {method: "POST"}).then(tick)));
+tick();
+setInterval(tick, 300);
+</script>
+</body>
+</html>

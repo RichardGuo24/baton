@@ -1,0 +1,10 @@
+# Keep the image build context small and free of host build output.
+build/
+cmake-build-*/
+.git/
+.cache/
+docs/
+deploy/terraform/
+**/__pycache__/
+*.wal
+test.py

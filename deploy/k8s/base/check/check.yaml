@@ -1,0 +1,30 @@
+# Run after the chaos job, once every agent pod is gone: reads the ledgers and the server's state,
+# and fails if any invariant broke (scripts/invariant_check.py).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: baton-check
+  namespace: baton
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: check
+          image: baton-tools:dev
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "invariant_check.py"]
+          env:
+            - {name: BATON_HOST, value: baton-0.baton}
+            - {name: LEDGER_DIR, value: /ledger}
+            - {name: LEASE_MS, value: "3000"}  # must match the server's --lease-ms
+          volumeMounts:
+            - name: ledger
+              mountPath: /ledger
+              readOnly: true
+      volumes:
+        - name: ledger
+          hostPath:
+            path: /var/baton-ledger
+            type: Directory

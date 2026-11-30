@@ -1,0 +1,68 @@
+# One baton-server. Kubernetes is here to prove fault tolerance, not to scale the server: one
+# replica, killed over and over, restarted in place on the same log (docs/design.md, "Deployment").
+---
+# Headless (clusterIP: None): no load-balanced virtual IP, just DNS. Each StatefulSet pod gets a
+# stable name, so agents always connect to baton-0.baton:7000, whichever node or IP it is on now.
+apiVersion: v1
+kind: Service
+metadata:
+  name: baton
+  namespace: baton
+spec:
+  clusterIP: None
+  selector:
+    app: baton-server
+  ports:
+    - name: baton
+      port: 7000
+---
+# A StatefulSet, not a Deployment: a stable identity (baton-0) and a PersistentVolumeClaim that
+# follows that identity. When the pod is killed, the replacement mounts the same volume and replays
+# the same baton.wal. A Deployment's replacement pod could start before the old one is gone, and
+# two servers on one log would break everything Baton guarantees.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: baton
+  namespace: baton
+spec:
+  serviceName: baton
+  replicas: 1
+  selector:
+    matchLabels:
+      app: baton-server
+  template:
+    metadata:
+      labels:
+        app: baton-server
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        fsGroup: 10001  # the image runs as uid 10001; make the volume writable for it
+      containers:
+        - name: baton-server
+          image: baton-server:dev
+          imagePullPolicy: IfNotPresent
+          # Appended to the image's ENTRYPOINT (--host 0.0.0.0 --port 7000 --wal /data/baton.wal).
+          # A short lease so the chaos test sees many expiries; keep LEASE_MS in the check job and
+          # HEARTBEAT_S in the agents in step with it.
+          args: ["--lease-ms", "3000"]
+          ports:
+            - containerPort: 7000
+          readinessProbe:
+            tcpSocket:
+              port: 7000
+            periodSeconds: 1
+          resources:
+            requests: {cpu: 250m, memory: 128Mi}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

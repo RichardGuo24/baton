@@ -2,6 +2,8 @@
 
 #include <unordered_map>
 
+#include "baton/path_trie.h"
+
 namespace baton {
 
 using nlohmann::json;
@@ -99,6 +101,27 @@ Request parse_request(std::string_view line) {
         for (const auto& p : *it) {
             if (!p.is_string() || p.get<std::string>().empty())
                 throw ProtocolError(req.req_id, "'paths' must contain non-empty strings");
+            // Bounded size: the lock trie's conflict search recurses one level per segment, so
+            // a path like "a/a/a/..." with hundreds of thousands of segments (a 1 MiB request
+            // allows that) would overflow the stack, and do it again on every replay. Real repo
+            // paths are nowhere near these limits.
+            const std::string& path = p.get_ref<const std::string&>();
+            std::vector<std::string> segs = split_path(path);
+            if (path.size() > kMaxPathBytes || segs.size() > kMaxPathSegments) {
+                throw ProtocolError(req.req_id,
+                                    "each path must be at most " + std::to_string(kMaxPathBytes) +
+                                        " bytes and " + std::to_string(kMaxPathSegments) +
+                                        " directories deep");
+            }
+            // ".." would let "src/../secrets" land on a different lock-trie node than "secrets"
+            // and slip past its lock. Paths are relative to the repo root, so there's no need.
+            for (const std::string& seg : segs) {
+                if (seg == "..") {
+                    throw ProtocolError(req.req_id,
+                                        "paths must not contain '..'; give them relative to the "
+                                        "repo root, like src/parser/");
+                }
+            }
             req.paths.push_back(p.get<std::string>());
         }
     }

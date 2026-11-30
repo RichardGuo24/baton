@@ -44,8 +44,9 @@ Work in small steps and commit after each one that builds and passes tests. Keep
 
 Write `docs/walkthrough-weekN.md`: how a request flows through the new code, each design decision
 and its alternative, the bugs or edge cases hit along the way, and 10 to 15 interview-style
-questions (no answers). Then stop and offer to quiz Richard, one question at a time, no hints up
-front, before starting the next week.
+questions (no answers). Add any new gaps to `docs/known-gaps.md` and close the ones fixed. Then
+stop and offer to quiz Richard, one question at a time, no hints up front, before starting the
+next week.
 
 Also in scope:
 - Build files (CMake), CI, Docker, Kubernetes, Terraform
@@ -60,6 +61,10 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBATON_SANITIZE=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+The server is Linux-only (epoll). On Richard's Mac, build and test in the dev container instead:
+`scripts/dev.sh test` runs the same steps as CI (see README, "Developing on macOS"). Docker
+Desktop must be running.
 
 Spec tests for unbuilt parts are prefixed `DISABLED_`. Remove the prefix when the part is
 implemented. CI must stay green: never leave an enabled test failing on `main`.

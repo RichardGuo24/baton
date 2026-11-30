@@ -1,0 +1,203 @@
+{
+  "server": "/build-release/server/baton-server",
+  "throughput": [
+    {
+      "connections": 1,
+      "processes": 1,
+      "duration_s": 10.0,
+      "claims": 6974,
+      "errors": 0,
+      "claims_per_s": 697.4,
+      "p50_us": 369.24999994880636,
+      "p99_us": 1906.5000001319277,
+      "p999_us": 2175.125000121625,
+      "mode": "group commit",
+      "server_cpu": 0.061712051562197,
+      "records_per_fsync": 1.0
+    },
+    {
+      "connections": 8,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 27571,
+      "errors": 0,
+      "claims_per_s": 2757.1,
+      "p50_us": 712.5419997464633,
+      "p99_us": 3075.7499998799176,
+      "p999_us": 3679.3750000470027,
+      "mode": "group commit",
+      "server_cpu": 0.10949608762670829,
+      "records_per_fsync": 4.001279618761859
+    },
+    {
+      "connections": 32,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 84302,
+      "errors": 0,
+      "claims_per_s": 8430.2,
+      "p50_us": 967.8749997874547,
+      "p99_us": 3501.125000184402,
+      "p999_us": 4443.541999989975,
+      "mode": "group commit",
+      "server_cpu": 0.21622415739984951,
+      "records_per_fsync": 16.138105778191985
+    },
+    {
+      "connections": 128,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 196480,
+      "errors": 0,
+      "claims_per_s": 19648.0,
+      "p50_us": 1753.9170003146864,
+      "p99_us": 5673.165999724006,
+      "p999_us": 9250.916999917536,
+      "mode": "group commit",
+      "server_cpu": 0.4144351039649424,
+      "records_per_fsync": 63.98486197684773
+    },
+    {
+      "connections": 1,
+      "processes": 1,
+      "duration_s": 10.0,
+      "claims": 6209,
+      "errors": 0,
+      "claims_per_s": 620.9,
+      "p50_us": 365.8340001493343,
+      "p99_us": 2096.2499997949635,
+      "p999_us": 4636.915999981284,
+      "mode": "fsync per write",
+      "server_cpu": 0.05647763989132318,
+      "records_per_fsync": 1.0
+    },
+    {
+      "connections": 8,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 6424,
+      "errors": 0,
+      "claims_per_s": 642.4,
+      "p50_us": 3932.6670002992614,
+      "p99_us": 7390.624999970896,
+      "p999_us": 11048.958999708702,
+      "mode": "fsync per write",
+      "server_cpu": 0.051261361621731914,
+      "records_per_fsync": 1.0
+    },
+    {
+      "connections": 32,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 6985,
+      "errors": 0,
+      "claims_per_s": 698.5,
+      "p50_us": 15244.333000282495,
+      "p99_us": 27188.33300014012,
+      "p999_us": 43499.791999693116,
+      "mode": "fsync per write",
+      "server_cpu": 0.054642101653353516,
+      "records_per_fsync": 1.0
+    },
+    {
+      "connections": 128,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 7424,
+      "errors": 0,
+      "claims_per_s": 742.4,
+      "p50_us": 58588.124999914726,
+      "p99_us": 68010.79100023344,
+      "p999_us": 69859.91700003069,
+      "mode": "fsync per write",
+      "server_cpu": 0.050505367168774254,
+      "records_per_fsync": 1.0
+    },
+    {
+      "connections": 1,
+      "processes": 1,
+      "duration_s": 10.0,
+      "claims": 67717,
+      "errors": 0,
+      "claims_per_s": 6771.7,
+      "p50_us": 48.37500000576256,
+      "p99_us": 75.8330002099683,
+      "p999_us": 165.33400003027054,
+      "mode": "no WAL",
+      "server_cpu": 0.27526434727207366,
+      "records_per_fsync": null
+    },
+    {
+      "connections": 8,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 389772,
+      "errors": 0,
+      "claims_per_s": 38977.2,
+      "p50_us": 65.79199998668628,
+      "p99_us": 105.33400018175598,
+      "p999_us": 314.0420003546751,
+      "mode": "no WAL",
+      "server_cpu": 0.943620182115106,
+      "records_per_fsync": null
+    },
+    {
+      "connections": 32,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 537330,
+      "errors": 0,
+      "claims_per_s": 53733.0,
+      "p50_us": 196.04199997047544,
+      "p99_us": 248.04200029393542,
+      "p999_us": 702.4169999567675,
+      "mode": "no WAL",
+      "server_cpu": 0.9470638259241754,
+      "records_per_fsync": null
+    },
+    {
+      "connections": 128,
+      "processes": 8,
+      "duration_s": 10.0,
+      "claims": 584054,
+      "errors": 0,
+      "claims_per_s": 58405.4,
+      "p50_us": 716.9589998738957,
+      "p99_us": 997.1660001610871,
+      "p999_us": 3058.166999835521,
+      "mode": "no WAL",
+      "server_cpu": 0.9456279193544836,
+      "records_per_fsync": null
+    }
+  ],
+  "recovery": [
+    {
+      "records": 10000,
+      "bytes": 779206,
+      "median_s": 0.02595608399997218,
+      "min_s": 0.025891333000345185,
+      "max_s": 0.026707417000125133
+    },
+    {
+      "records": 100000,
+      "bytes": 7916891,
+      "median_s": 0.2516587079999226,
+      "min_s": 0.2504063760002282,
+      "max_s": 0.2579853339998408
+    },
+    {
+      "records": 1000000,
+      "bytes": 80418696,
+      "median_s": 2.631892918000176,
+      "min_s": 2.5302967089996855,
+      "max_s": 2.6514090009995925
+    }
+  ],
+  "reclaim": {
+    "lease_ms": 500,
+    "trials": 20,
+    "p50_ms": 10.0,
+    "max_ms": 11,
+    "min_ms": 1
+  }
+}

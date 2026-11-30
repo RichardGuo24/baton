@@ -13,15 +13,20 @@
 namespace {
 
 void usage() {
-    std::cerr << "usage: baton-server [--host ADDR] [--port N] [--wal PATH | --no-wal]\n"
-                 "  defaults: --host 0.0.0.0 --port 7000 --wal baton.wal\n"
-                 "  --no-wal: keep everything in memory only; all state is lost on exit\n";
+    std::cerr << "usage: baton-server [--host ADDR] [--port N] [--wal PATH | --no-wal]"
+                 " [--lease-ms N] [--no-group-commit]\n"
+                 "  defaults: --host 0.0.0.0 --port 7000 --wal baton.wal --lease-ms 60000\n"
+                 "  --no-wal: keep everything in memory only; all state is lost on exit\n"
+                 "  --lease-ms: how long a claim lasts without a heartbeat (short values are for "
+                 "tests)\n"
+                 "  --no-group-commit: fsync after every write request (benchmarks only)\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     baton::ServerConfig config;
+    baton::TimeMs lease_ms = baton::kDefaultLeaseMs;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&]() -> std::string {
@@ -35,13 +40,31 @@ int main(int argc, char** argv) {
         else if (arg == "--port") config.port = static_cast<uint16_t>(std::stoi(next()));
         else if (arg == "--wal") config.wal_path = next();
         else if (arg == "--no-wal") config.use_wal = false;
+        else if (arg == "--no-group-commit") config.group_commit = false;
+        else if (arg == "--lease-ms") {
+            long long v = std::atoll(next().c_str());
+            if (v <= 0) {
+                std::cerr << "baton-server: --lease-ms must be a positive number of milliseconds\n";
+                return 2;
+            }
+            lease_ms = static_cast<baton::TimeMs>(v);
+        }
         else if (arg == "-h" || arg == "--help") { usage(); return 0; }
         else { usage(); return 2; }
     }
 
     try {
         baton::SystemClock clock;
-        baton::TaskStore store;
+        // The shim heartbeats every 20 s by default. With a lease shorter than about three of
+        // those, real agents would lose their tasks between heartbeats. Fine for tests, which
+        // don't use the shim; say so loudly in case someone runs it for real.
+        constexpr baton::TimeMs kShimHeartbeatMs = 20'000;
+        if (lease_ms < 3 * kShimHeartbeatMs) {
+            std::cerr << "warning: --lease-ms " << lease_ms
+                      << " is shorter than three shim heartbeats (20 s each by default). Agents "
+                         "using the shim will lose their tasks; use this only for tests.\n";
+        }
+        baton::TaskStore store(lease_ms);
 
         if (!config.use_wal) {
             // In-memory mode: nothing to replay, nothing to write. The loop still holds replies
@@ -62,6 +85,8 @@ int main(int argc, char** argv) {
         baton::WalWriter wal(config.wal_path);
         baton::Server server(config, store, &wal, clock);
         server.run();
+        std::cerr << "wal: " << wal.records_synced() << " records in " << wal.fsyncs()
+                  << " fsyncs\n";
     } catch (const std::exception& e) {
         std::cerr << "baton-server: " << e.what() << "\n";
         return 1;

@@ -116,7 +116,7 @@ Agents see seven MCP tools. The shim maps each to one request on the TCP protoco
 | `lock_paths` | `lock` | task_id, paths | ok, or who holds what | Yes |
 | `add_note` | `note` | task_id, text | ok | Yes |
 | `complete_task` | `complete` | task_id, summary (`text`) | ok; locks released | Yes |
-| `release_task` | `release` | task_id, reason (`text`) | ok; task back to open | Yes |
+| `release_task` | `release` | task_id, reason (`text`) | ok; task back to open; a non-empty reason is kept as a note ("Released: ...") for the next claimer | Yes |
 
 **Wire protocol.** Newline-delimited JSON over TCP, one request per line, one response per line, matched by `req_id`. The shim fills in `agent`.
 
@@ -141,7 +141,7 @@ A claim is only valid while its lease is renewed; the event loop itself is the t
 
 **Leases**
 
-- Lease length: 60 s (`kLeaseMs`). Shims heartbeat every 20 s, so two missed heartbeats are tolerated.
+- Lease length: 60 s by default (`kDefaultLeaseMs`), set with `--lease-ms`. Shims heartbeat every 20 s, so two missed heartbeats are tolerated. The crash test runs with a short lease (hundreds of ms) so it can check reclaim timing without waiting a minute per round; the server warns when the lease is under three heartbeats. Replay does not depend on the lease length: each claim's expiry is computed once and logged, and only `rearm_leases` uses the current setting.
 - On claim or heartbeat: set `lease_expiry = now + 60s` and push `{expiry, task, lease_gen}` onto the heap.
 - On claim only: increment `lease_gen`. Any older heap entry for that task now has a stale generation.
 - Expiry check: each loop iteration calls `epoll_wait` with a timeout equal to the time until the heap's earliest expiry. After it returns, pop every entry whose expiry has passed. Skip it if the task's `lease_gen` or `lease_expiry` no longer match (a later heartbeat or claim superseded it). Otherwise expire the task: log an `ExpireM`, set it to Open, release its paths.
@@ -186,11 +186,11 @@ The rule is: no reply leaves the server until every change it depends on has bee
 **Recovery on startup**
 
 1. Open the log and read records in order.
-2. For each record, check `len` and `crc32`. A short or corrupt record at the end is a torn write from the crash: truncate the file at that point and stop.
+2. For each record, check `len` and `crc32`. Stop at the first short or corrupt record. If no valid record exists anywhere after it, it is a torn write from the crash: truncate the file at that point (`ftruncate`, then `fsync` so the garbage cannot come back in front of new records) and stop.
 3. Decode each valid record into a `Mutation` and `apply()` it, the same function the live server uses.
 4. Give every Claimed task a fresh lease, rebuild the heap, then start accepting connections.
 
-A corrupt record in the middle of the file (not the tail) means real disk damage; the server refuses to start rather than guess.
+A bad record with a valid record anywhere after it means real disk damage; the server refuses to start rather than guess. Replay finds this by trying to decode a record at every byte offset after the bad spot. A plain "corrupt record followed by more bytes" rule is not enough: a length field damaged in the middle can point past the end of the file and look exactly like a torn tail, while the records after it are intact and may have been acknowledged.
 
 ## Failure scenarios
 
@@ -232,7 +232,7 @@ Kubernetes is used to prove fault tolerance at scale, not to scale the server: o
 2. Every `complete_task` that got "ok" is still Done after any number of restarts.
 3. No two tasks ever held overlapping paths at the same time.
 4. Every task held by a killed agent returned to Open within one lease period (+ 1 s slack).
-5. Notes are never lost: the count after recovery equals the count acknowledged.
+5. Notes are never lost: every acknowledged note is present after recovery, and every present note was actually sent. (Not "count equals acknowledged": a crash can make a note durable while losing its reply.)
 
 **Test layers**
 
@@ -246,7 +246,7 @@ Kubernetes is used to prove fault tolerance at scale, not to scale the server: o
 | --- | --- |
 | Claims per second | Load generator with N connections, each claim-then-complete in a loop |
 | p50 and p99 claim latency (µs) | Client-side timing per request |
-| Throughput with vs without group commit | `fsync` per request vs per loop iteration |
+| Throughput with vs without group commit | `fsync` per request (`--no-group-commit`, a benchmark-only flag; replies are still held to the end of the iteration) vs per loop iteration |
 | Recovery time | Process start to accepting connections, for logs of 10k, 100k and 1M records |
 | Lease reclaim time | Agent kill to task back in Open |
 

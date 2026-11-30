@@ -32,6 +32,10 @@ struct ServerConfig {
     uint16_t port = 7000;
     std::string wal_path = "baton.wal";
     bool use_wal = true;  // --no-wal: keep all state in memory only (lost on restart)
+    // --no-group-commit: fsync after every mutating request instead of once per loop iteration.
+    // Only for the week 5 benchmark that measures what group commit buys; replies are still held
+    // until the end of the iteration, so correctness is the same, just slower.
+    bool group_commit = true;
 };
 
 class Server {
@@ -78,6 +82,8 @@ class Server {
     void on_readable(Connection& c);
     void handle_line(Connection& c, std::string_view line);
     void commit_and_release_replies();
+    int epoll_timeout_ms() const;
+    void expire_leases();
     void flush(Connection& c);
     void update_interest(Connection& c);
     void mark_for_close(Connection& c);

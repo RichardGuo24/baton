@@ -36,10 +36,10 @@ struct Record {
 
 inline constexpr size_t kRecordHeaderBytes = 4 + 4;  // len + crc32
 
-// TODO(richard): standard CRC-32 (polynomial 0xEDB88320, reflected). crc32("123456789") == 0xCBF43926.
+// Standard CRC-32 (polynomial 0xEDB88320, reflected; same as zlib). crc32("123456789") == 0xCBF43926.
 uint32_t crc32(std::string_view data);
 
-// TODO(richard): serialize one record into the layout above.
+// Serializes one record into the layout above.
 std::string encode_record(const Record& r);
 
 enum class DecodeStatus {
@@ -54,7 +54,8 @@ struct DecodeResult {
     size_t consumed = 0;  // bytes used from the front of buf (only meaningful when Ok)
 };
 
-// TODO(richard): decode one record from the front of buf.
+// Decodes one record from the front of buf. Trailing bytes after the record are left alone;
+// `consumed` says where the next record starts.
 DecodeResult decode_record(std::string_view buf);
 
 class WalError : public std::runtime_error {
@@ -64,7 +65,8 @@ class WalError : public std::runtime_error {
 
 class WalWriter {
    public:
-    // TODO(richard): open with O_WRONLY | O_CREAT | O_APPEND. Throw WalError on failure.
+    // Opens (or creates) the log with O_WRONLY | O_APPEND. A newly created log also gets its
+    // directory fsync'd so the file itself survives a power loss. Throws WalError on failure.
     explicit WalWriter(const std::string& path);
     ~WalWriter();
     WalWriter(const WalWriter&) = delete;
@@ -79,9 +81,17 @@ class WalWriter {
 
     size_t pending_bytes() const { return buffer_.size(); }
 
+    // Totals since open, printed at shutdown. Their ratio shows group commit working: with many
+    // clients, records_synced() is many times fsyncs().
+    uint64_t records_synced() const { return records_synced_; }
+    uint64_t fsyncs() const { return fsyncs_; }
+
    private:
     int fd_ = -1;
     std::string buffer_;
+    uint64_t pending_records_ = 0;
+    uint64_t records_synced_ = 0;
+    uint64_t fsyncs_ = 0;
 };
 
 struct ReplayResult {
@@ -90,10 +100,10 @@ struct ReplayResult {
     bool truncated_tail = false;  // true if a torn/corrupt final record was cut off
 };
 
-// TODO(richard): read the whole log (a missing file means an empty log).
-//  - Incomplete or Corrupt record at the very end of the file: truncate the file to valid_bytes
-//    (ftruncate) and return what was read. This is the normal crash case.
-//  - Corrupt record followed by more data: real damage. Throw WalError rather than guess.
+// Reads the whole log (a missing file means an empty log).
+//  - A bad record (Incomplete or Corrupt) with no valid record anywhere after it is a torn tail
+//    from a crash: truncate the file to valid_bytes (ftruncate + fsync) and return what was read.
+//  - A bad record followed by any valid record is real damage: throw WalError rather than guess.
 ReplayResult replay_wal(const std::string& path);
 
 }  // namespace baton

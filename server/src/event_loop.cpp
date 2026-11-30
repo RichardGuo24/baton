@@ -13,6 +13,8 @@
 #include <cerrno>
 #include <cstring>  // strerror
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 
 #include "baton/mutation.h"
@@ -122,11 +124,8 @@ void Server::run() {
     epoll_event events[kMaxEvents];
     running_ = true;
     while (running_) {
-        // Step 1. Wait for something to happen.
-        // TODO(week 3): timeout = time until store_.next_expiry(), so the loop wakes up to expire
-        // leases even when no client sends anything. Until then leases never expire: wait forever.
-        int timeout_ms = -1;
-        int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, timeout_ms);
+        // Step 1. Wait for something to happen: a client, a signal, or the next lease expiry.
+        int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, epoll_timeout_ms());
         if (n < 0) {
             if (errno == EINTR) continue;  // interrupted by a signal (e.g. a debugger); just retry
             fail("epoll_wait");
@@ -161,7 +160,9 @@ void Server::run() {
             if ((ev & (EPOLLOUT | EPOLLHUP | EPOLLERR)) && !c.closing) flush(c);
         }
 
-        // Step 4. TODO(week 3): collect_expired(now), apply + append each ExpireM.
+        // Step 4. Expire leases that ran out, AFTER this iteration's requests. So a heartbeat
+        // arriving in the same iteration as its lease's expiry wins, and the agent keeps the task.
+        expire_leases();
 
         // Steps 5-7. One fsync for everything appended above, then release the held replies.
         commit_and_release_replies();
@@ -287,13 +288,34 @@ void Server::handle_line(Connection& c, std::string_view line) {
                 reply = error_response(req_id, err->code, err->message, err->extra);
             } else {
                 const Mutation& m = std::get<Mutation>(p);
-                // Log first, then change memory: the usual write-ahead order. The record is only
-                // buffered here; the fsync happens once for the whole iteration. Applying now, not
-                // after the fsync, is what lets the next request in this batch see this change.
-                if (wal_) wal_->append(to_record(m));
+                // Order: encode, apply, append.
+                //  - Encode first because it is the step that can fail on bad input, and it
+                //    changes nothing. Failing here leaves memory and log both untouched.
+                //  - Apply before append so that if apply() ever throws, the record never reaches
+                //    the log. apply() is deterministic, so a logged record that threw live would
+                //    throw again on every replay and the server could never restart.
+                //  - Append only copies bytes into the WAL buffer and cannot fail short of running
+                //    out of memory.
+                // This is still write-AHEAD where it matters: no reply leaves until the fsync in
+                // commit_and_release_replies(). Applying now, not after the fsync, is what lets
+                // the next request in this batch see this change (see "the double claim" in
+                // docs/walkthrough-week1.md).
+                std::optional<Record> record;
+                if (wal_) record = to_record(m);
                 reply = ok_response(req_id, store_.apply(m));
+                if (record) {
+                    wal_->append(*record);
+                    // Benchmark mode: one fsync per request, the cost group commit avoids. A
+                    // failure must stop the server like the normal commit point does, so the
+                    // catch blocks below rethrow WalError instead of turning it into a reply.
+                    if (!config_.group_commit) wal_->sync();
+                }
             }
         }
+    } catch (const WalError&) {
+        // A failed write or fsync is not this request's fault, and continuing would serve state
+        // that may not be on disk (fsyncgate). Leave run(); main exits; replay recovers.
+        throw;
     } catch (const ProtocolError& e) {
         reply = error_response(e.req_id(), ErrorCode::BadRequest,
                                std::string("Bad request: ") + e.what() +
@@ -307,14 +329,55 @@ void Server::handle_line(Connection& c, std::string_view line) {
     held_.push_back({c.fd, std::move(reply)});
 }
 
-void Server::commit_and_release_replies() {
-    if (held_.empty()) return;
+// How long epoll_wait may sleep: until the earliest lease expiry, or forever if nothing is held.
+//
+// This is what makes the loop a timer. With no clients sending anything, it still wakes up when a
+// lease runs out, so a dead agent's task is reclaimed on time, not whenever the next request
+// happens to arrive.
+//
+// The earliest heap entry may be stale (renewed or completed since). Then we wake up early, find
+// nothing to expire, and compute a new timeout: harmless. If the expiry is already due, return 0
+// so epoll_wait only polls.
+int Server::epoll_timeout_ms() const {
+    std::optional<TimeMs> next = store_.next_expiry();
+    if (!next) return -1;  // no leases: sleep until a client or a signal wakes us
+    TimeMs now = clock_.now();
+    if (*next <= now) return 0;
+    // epoll_wait takes an int; clamp rather than overflow for very long leases.
+    TimeMs wait = *next - now;
+    return wait > static_cast<TimeMs>(std::numeric_limits<int>::max())
+               ? std::numeric_limits<int>::max()
+               : static_cast<int>(wait);
+}
 
+// Turn every lease that has run out into a logged ExpireM, the same way a request's mutation is
+// handled: encode, apply, append. The fsync in commit_and_release_replies covers these too, so the
+// task goes back to Open on disk in the same commit as everything else this iteration. No client
+// is waiting on these records; any later claim of the task is answered only after its own fsync,
+// which comes after this one in the log.
+//
+// Not wrapped in try/catch: unlike a request, nothing here depends on client input, so a throw is
+// a server bug. Letting it leave run() makes main exit, and replay rebuilds from the log (the heap
+// entries popped here are rebuilt by rearm_leases).
+void Server::expire_leases() {
+    for (const ExpireM& e : store_.collect_expired(clock_.now())) {
+        Mutation m = e;
+        std::optional<Record> record;
+        if (wal_) record = to_record(m);
+        store_.apply(m);
+        if (record) wal_->append(*record);
+    }
+}
+
+void Server::commit_and_release_replies() {
     // Step 5: the group-commit point. One fsync makes every record appended this iteration
     // durable. If it throws, the exception leaves run(): memory already contains changes that
     // may not be on disk, and the only safe thing is to stop and let replay rebuild from the log.
     // The held replies are dropped, so no client is ever told "ok" about a lost change.
+    // Checked separately from held_ on purpose: every appended record today comes with a held
+    // reply, but week 3's lease expiry appends records that no client is waiting on.
     if (wal_ && wal_->pending_bytes() > 0) wal_->sync();
+    if (held_.empty()) return;
 
     // Step 6: release replies in arrival order. Every reply, including reads and errors, waited
     // for the fsync, so a client can never see state that a crash could still take back, and

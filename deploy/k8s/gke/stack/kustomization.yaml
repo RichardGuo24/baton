@@ -1,0 +1,14 @@
+resources:
+  - ../../base/stack
+# Images come from the Artifact Registry repository created by deploy/terraform.
+# scripts/k8s_chaos.sh gke replaces REGISTRY with the repository URL at apply time.
+images:
+  - name: baton-server
+    newName: REGISTRY/baton-server
+    newTag: dev
+  - name: baton-tools
+    newName: REGISTRY/baton-tools
+    newTag: dev
+replicas:
+  - name: baton-agent
+    count: 120
