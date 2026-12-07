@@ -71,9 +71,10 @@ cluster.
 
 ## Bugs and edge cases hit along the way
 
-- **Four false alarms from the checker, all in the replay order, none in the server.** Each time
-  the kept ledgers and `baton.wal` were decoded side by side, and each time the WAL showed the
-  server had done the right thing:
+- **Six false alarms from the checker, all in the replay order, none in the server.** For the
+  first four, the kept ledgers and `baton.wal` were decoded side by side, and each time the WAL
+  showed the server had done the right thing. For 5 and 6, the order of lines in the agents' own
+  ledgers (from a local reproduction) was enough to show it:
   1. An agent released a task and claimed again **in the same millisecond**. The checker sorted
      claims before "sent" events at equal times, so it replayed the claim before the release.
      Fix: at equal times, sent, then claims, then acked.
@@ -84,6 +85,14 @@ cluster.
   4. That fix exposed the next one: lock, release and re-claim of one task in one millisecond. The
      lock, now replayed after the re-claim, was attached to the new claim, which never had it.
      Fix: a lock belongs to the claim that already existed when the lock was *sent*.
+  5. Fix 4 compared milliseconds (`claimed_at <= sent`), so it still failed when the lock was sent
+     in the *same* millisecond as the re-claim. This failed CI on `main` after the same code had
+     passed on the pull request. Fix: take the claim a lock belongs to from the order of lines in
+     the agent's own ledger, which is exact, not from timestamps.
+  6. Found while reproducing 5 with the log on tmpfs (fast fsyncs make same-millisecond sequences
+     common): lock on task A, complete A, claim task B on the same path, in one millisecond. The
+     lock is checked after B's claim, so B seemed to hold the path first. Fix: if A's hold may be
+     over, only a lock from an earlier millisecond counts as a conflict.
   After each fix the kept ledgers were replayed again offline. To make sure the loosening hadn't made
   the checker blind, it was run against a server with a planted bug (conflict check ignoring
   descendants): it failed within a second. Then two clean 120 s runs.

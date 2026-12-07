@@ -53,6 +53,10 @@ class RemoteServer:
 def load_events() -> list[dict]:
     events = []
     for path in sorted(glob.glob(os.path.join(LEDGER_DIR, "*.jsonl"))):
+        # Which claim each lock belongs to comes from the order of lines in the agent's own file,
+        # which is exact: its main thread writes both. Timestamps can't say, because an agent can
+        # lock, release and re-claim one task within a single millisecond.
+        claimed_at: dict[int, int] = {}  # task id -> server time of this agent's latest claim
         with open(path) as f:
             for n, line in enumerate(f):
                 try:
@@ -60,6 +64,10 @@ def load_events() -> list[dict]:
                 except json.JSONDecodeError:
                     continue  # a line cut short when the pod was deleted: it never counted
                 ev["_order"] = (path, n)
+                if ev["ev"] == "claim":
+                    claimed_at[ev["task"]] = ev["expiry"] - LEASE_MS
+                elif ev["ev"] == "lock":
+                    ev["claimed_at"] = claimed_at.get(ev["task"])
                 events.append(ev)
 
     # Ties within one millisecond happen (an agent can release a task and claim it again in the
@@ -100,7 +108,8 @@ def replay(events: list[dict], ledger: Ledger) -> dict[str, int]:
         elif kind == "heartbeat" and mine:
             hold.expiry = max(hold.expiry, ev["expiry"])
         elif kind == "lock":
-            ledger.on_lock(task, agent, ev["paths"], ev["sent"], ev["acked"])
+            ledger.on_lock(task, agent, ev["paths"], ev["sent"], ev["acked"],
+                           ev["claimed_at"])
         elif kind == "note_sent":
             ledger.notes_sent.setdefault(task, set()).add(ev["text"])
         elif kind == "note_acked":
