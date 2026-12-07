@@ -148,13 +148,22 @@ class Ledger:
                             f"{other.task} ({other.agent}) held {theirs!r} since {since} "
                             f"until at least {other.expiry}")
 
-    def on_lock(self, task: int, agent: str, paths: list[str], sent: int, acked: int) -> None:
-        self.check_paths(task, agent, paths, sent, acked)
+    def on_lock(self, task: int, agent: str, paths: list[str], sent: int, acked: int,
+                claimed_at: int | None) -> None:
+        """`task` got more paths at some server time in [sent, acked], under the claim this agent
+        made at `claimed_at` (which identifies the claim; None if it is unknown)."""
+        # Is the claim this lock belongs to still the latest one? A replay of agent ledgers can
+        # already have seen a newer claim of the same task (lock, release and re-claim in one
+        # millisecond), and that claim never had these paths. Comparing times can't tell the two
+        # claims apart when it all happens in one millisecond, so the caller says which it was.
         h = self.holds.get(task)
-        # Attach the paths to the claim that already existed when the lock was SENT. A replay of
-        # agent ledgers can see a newer claim of the same task first (lock, release and re-claim
-        # in one millisecond), and that claim never had these paths.
-        if h and h.agent == agent and h.claimed_at <= sent:
+        current = h is not None and h.agent == agent and h.claimed_at == claimed_at
+        # If our hold may have ended by `acked`, another task's lock that starts in the very
+        # millisecond we sent ours may have come after it (lock, complete, then claim another task
+        # on the same path). Only a lock from an earlier millisecond proves a conflict then.
+        maybe_over = not current or h.ended_by(acked)
+        self.check_paths(task, agent, paths, sent - 1 if maybe_over else sent, acked)
+        if current:
             h.locks += [(p, acked) for p in paths]
             self.locking[task] = h
 
@@ -234,6 +243,7 @@ def worker(port: int, agent: str, ledger: Ledger, rng: random.Random) -> None:
             target = r["task"]["id"]
             with ledger.lock:
                 ledger.on_claim(target, agent, r["lease_expiry"], paths)
+            claimed_at = r["lease_expiry"] - ledger.lease_ms  # as in on_claim: names this claim
 
             if rng.random() < 0.25:
                 extra = [rng.choice(PATH_POOL)]
@@ -241,7 +251,7 @@ def worker(port: int, agent: str, ledger: Ledger, rng: random.Random) -> None:
                 r = c.call("lock", agent=agent, task=target, paths=extra)
                 with ledger.lock:
                     if r["ok"]:
-                        ledger.on_lock(target, agent, extra, sent, now_ms())
+                        ledger.on_lock(target, agent, extra, sent, now_ms(), claimed_at)
                     elif r.get("code") == "PATH_LOCKED":
                         ledger.lock_conflicts_refused += 1
 
